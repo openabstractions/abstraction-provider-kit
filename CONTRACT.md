@@ -700,11 +700,21 @@ for it (`WaitForRoot`). `HoldAdmission(root)` then takes `admission.lock` alone
 for the runtime's life and watches the root for new folders; the runtime admits each
 new box, lets its processes check the runtime's own identity
 (`AdmitServerQueries`), and records the admitted SIDs in `admission.json`
-(`Publish`). A box's start (`openabstractions run`) calls
-`WaitForAdmission(root, sid, 5 s)` before it starts the program: it waits until
-the record names the box, and returns at once when no runtime holds the lock,
-since a runtime admits every box under the root when it starts. A lock that is
-not there yet gets one second, the moment a runtime takes to notice a new root. A runtime
+(`Publish`); a box it cannot admit for another reason it records as failed. A
+box's start (`openabstractions run`, `box open`) calls
+`WaitForAdmission(ctx, root, sid, runtime)` before it starts the program. It
+waits until the record names the box, reading the lock and the record again on
+each change the root's folder notification reports and when the runtime stops.
+It returns at once when no runtime holds the lock and the `RuntimeWatch` reads
+no runtime holding the instance claim of the root's state, since a runtime
+admits every box under the root when it starts. While a runtime holds that
+claim, a lock it has not taken yet is its start or its first sight of a new
+root, and the start waits for it; once that runtime stops, crash included, the
+start reads again. A box recorded as failed returns `ErrAdmissionFailed`. The
+start waits at most a budget derived from its caller's context, 30 s, and then
+starts the program with an advisory line, as for every outcome but the
+caller's own cancellation: the endpoints refuse the box's processes until the
+runtime admits it. A runtime
 that cannot hold the root logs one line and admits no box; every other caller
 is unaffected. When a box's folder goes, the runtime drops its SID from every
 endpoint at once and from the record. Removing a box deletes its profile and its folder under the root,
@@ -726,7 +736,7 @@ emitter (LOG-B1). The root's files belong to OA: the runtime and
 change in any release. The public box interface is `abstraction.box` (box
 admission ruling of 2026-11-23).
 
-Tests: `TestAdmissionHandshake`, `TestAdmissionRevokesAndHoldsItsCap`,
+Tests: `TestAdmissionHandshake`, `TestASlowRuntimeAdmitsBeforeTheBoxRuns`, `TestAStoppedRuntimeEndsTheWait`, `TestAdmissionRevokesAndHoldsItsCap`,
 `TestRemoveBox`, serve `TestRuntimeDropsRemovedBoxesAndReportsTheCap`, serve
 `TestBoxRemoveDropsAdmission` (the `box remove` commands end a folder and
 remove a real box, and the runtime drops its SID), serve

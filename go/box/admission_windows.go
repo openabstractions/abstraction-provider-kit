@@ -32,6 +32,9 @@ type admissionFile struct {
 	// Full names the boxes the runtime could not admit because its endpoints
 	// admit as many boxes as they can hold.
 	Full []string `json:"full,omitempty"`
+	// Failed names the boxes the runtime could not admit for another reason;
+	// its log line says which.
+	Failed []string `json:"failed,omitempty"`
 }
 
 // Entry is one box recorded under the root: its subject and its
@@ -170,12 +173,13 @@ func HoldAdmission(root string) (_ *AdmissionHold, err error) {
 	return h, nil
 }
 
-// Publish records containers as admitted and full as refused for the cap,
-// for a box's start to read (WaitForAdmission). The record is replaced whole.
-func (h *AdmissionHold) Publish(containers, full []string) error {
+// Publish records containers as admitted, full as refused for the cap and
+// failed as not admitted for another reason, for a box's start to read
+// (WaitForAdmission). The record is replaced whole.
+func (h *AdmissionHold) Publish(containers, full, failed []string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	raw, err := json.Marshal(admissionFile{Format: 1, Containers: containers, Full: full})
+	raw, err := json.Marshal(admissionFile{Format: 1, Containers: containers, Full: full, Failed: failed})
 	if err != nil {
 		return err
 	}
@@ -265,49 +269,112 @@ func readAdmission(root string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
-// WaitForAdmission waits up to wait for the runtime holding root's admission
-// to record sid. It reports false with no error at once when no runtime
-// holds it: the runtime admits every box under root when it starts.
-func WaitForAdmission(root, sid string, wait time.Duration) (bool, error) {
+// WaitForAdmission waits until the runtime holding root's admission records
+// sid, or ctx ends. It reports false with no error at once when no runtime
+// admits boxes under root: no runtime holds the lock and runtime, the
+// caller's watch of the runtime that serves the root's state, reads none
+// running. A runtime admits every box under root when it starts. While that
+// runtime runs, a lock not taken yet is its start or its first sight of a new
+// root, and the wait goes on; once it stops, the wait reads again and a lock
+// nobody holds returns false with no error. A nil runtime reads no runtime.
+// The wait reads the lock and the record again on each change the folder's
+// notification reports and when the runtime stops, and at no other moment.
+// A box the record names as full returns ErrTooManyBoxes, and one it names as
+// failed returns ErrAdmissionFailed. A ctx that ends first returns
+// ErrNotAdmitted joined with its error.
+func WaitForAdmission(ctx context.Context, root, sid string, runtime RuntimeWatch) (bool, error) {
 	name, err := windows.UTF16PtrFromString(admissionLock(root))
 	if err != nil {
 		return false, err
 	}
-	deadline := time.Now().Add(wait)
-	// A runtime notices a new root a moment after the first box's start made
-	// it, and only then makes the lock: a lock not there yet gets that moment.
-	missingUntil := time.Now().Add(time.Second)
+	// Armed before the first read: a lock taken, a record published or one
+	// removed after the read wakes the wait.
+	change, err := windows.FindFirstChangeNotification(filepath.Clean(root), false, windows.FILE_NOTIFY_CHANGE_FILE_NAME|windows.FILE_NOTIFY_CHANGE_LAST_WRITE)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		// No root: no box was ever made here and no runtime admits one.
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer windows.FindCloseChangeNotification(change)
+	stop, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(stop)
+	//unchecked: the event only wakes the wait below
+	defer context.AfterFunc(ctx, func() { windows.SetEvent(stop) })()
+	waits := []windows.Handle{stop, change}
+	running := false
+	if runtime != nil {
+		if gone := runtime(ctx); gone != nil {
+			ended, err := windows.CreateEvent(nil, 1, 0, nil)
+			if err != nil {
+				return false, err
+			}
+			defer windows.CloseHandle(ended)
+			left := make(chan struct{})
+			bridged := make(chan struct{})
+			defer func() { close(left); <-bridged }()
+			go func() {
+				defer close(bridged)
+				select {
+				case <-gone:
+					//unchecked: the event only wakes the wait below
+					windows.SetEvent(ended)
+				case <-left:
+				}
+			}()
+			waits, running = append(waits, ended), true
+		}
+	}
 	for {
 		h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-		if err == nil {
-			// Nobody holds the lock: no runtime admits boxes under root now.
-			windows.CloseHandle(h)
-			return false, nil
-		}
-		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-			if time.Now().After(missingUntil) {
+		switch {
+		case err == nil, errors.Is(err, windows.ERROR_FILE_NOT_FOUND), errors.Is(err, windows.ERROR_PATH_NOT_FOUND):
+			if err == nil {
+				windows.CloseHandle(h)
+			}
+			// Nobody holds the lock. A runtime that serves the root takes
+			// it once it sees the root.
+			if !running {
 				return false, nil
 			}
-			time.Sleep(20 * time.Millisecond)
-			continue
-		}
-		if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return false, err
-		}
-		if raw, err := readAdmission(root); err == nil {
-			var f admissionFile
-			if json.Unmarshal(raw, &f) == nil && f.Format == 1 {
-				if slices.Contains(f.Containers, sid) {
-					return true, nil
-				}
-				if slices.Contains(f.Full, sid) {
-					return false, ErrTooManyBoxes
+		case errors.Is(err, windows.ERROR_SHARING_VIOLATION):
+			if raw, err := readAdmission(root); err == nil {
+				var f admissionFile
+				if json.Unmarshal(raw, &f) == nil && f.Format == 1 {
+					switch {
+					case slices.Contains(f.Containers, sid):
+						return true, nil
+					case slices.Contains(f.Full, sid):
+						return false, ErrTooManyBoxes
+					case slices.Contains(f.Failed, sid):
+						return false, ErrAdmissionFailed
+					}
 				}
 			}
+		default:
+			return false, err
 		}
-		if time.Now().After(deadline) {
-			return false, fmt.Errorf("box: the runtime did not admit %s within %v", sid, wait)
+		if err := ctx.Err(); err != nil {
+			return false, errors.Join(ErrNotAdmitted, err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		event, err := windows.WaitForMultipleObjects(waits, false, windows.INFINITE)
+		if err != nil {
+			return false, err
+		}
+		switch event {
+		case windows.WAIT_OBJECT_0 + 1:
+			if err := windows.FindNextChangeNotification(change); err != nil {
+				return false, err
+			}
+		case windows.WAIT_OBJECT_0 + 2:
+			// The runtime stopped: its lock is let go with it.
+			waits, running = waits[:2], false
+		default:
+			return false, errors.Join(ErrNotAdmitted, ctx.Err())
+		}
 	}
 }

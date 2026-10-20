@@ -82,7 +82,7 @@ func TestObserverRefusesABAListenerSwap(t *testing.T) {
 	if !identity.LoopbackCeiling().Bindable {
 		t.Skip("listener identity unsupported")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), observerTestWait(t))
 	defer cancel()
 	serverA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`{"data":[]}`)) }))
 	defer serverA.Close()
@@ -121,7 +121,7 @@ func TestObserverRefusesABAListenerSwap(t *testing.T) {
 func TestObserverNativeListenerPresence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte(`{"data":[]}`)) }))
 	defer server.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), observerTestWait(t))
 	defer cancel()
 	present, err := inspect(ctx, server.URL)
 	if !identity.LoopbackCeiling().Bindable {
@@ -172,6 +172,32 @@ func TestObserverUnsupportedPresenceIsExplicitAndRequiresLiveServer(t *testing.T
 				}
 			})
 		}
+	}
+}
+
+// An unverified server slower than the router's own 2 s listing budget is
+// still a responding server: the observation's context alone bounds it.
+func TestObserverUnverifiedReadEndsWithTheObservation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2100 * time.Millisecond):
+			w.Write([]byte(`{"data":[]}`))
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	noProof := func(context.Context, string) (listener, error) { return listener{}, identity.ErrNoBinding }
+	ctx, cancel := context.WithTimeout(t.Context(), observerTestWait(t))
+	defer cancel()
+	got, _ := observeForPlatform(ctx, []*router.Host{router.LMStudio(server.URL)}, nil, time.Minute, "fixture", noProof, enginehttp.NewClient, "darwin", unverifiedReadClient)
+	if len(got) != 1 || got[0].Presence != "unverified" {
+		t.Fatal("a slow unverified server read absent", got)
+	}
+	short, cancelShort := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelShort()
+	started := time.Now()
+	if got, _ := observeForPlatform(short, []*router.Host{router.LMStudio(server.URL)}, nil, time.Minute, "fixture", noProof, enginehttp.NewClient, "darwin", unverifiedReadClient); len(got) != 0 || time.Since(started) > 2*time.Second {
+		t.Fatal("an observation cut short read the slow server", got, time.Since(started))
 	}
 }
 
@@ -297,4 +323,13 @@ func TestObserverKeepsFastServerAndOriginalSurveyAge(t *testing.T) {
 	if got, _ := observe(context.Background(), []*router.Host{fast}, snapshot, time.Minute, present.account, func(context.Context, string) (listener, error) { return listener{}, errors.New("listener disappeared") }, fixtureClient); len(got) != 0 {
 		t.Fatal("cached Up bypassed program presence", got)
 	}
+}
+
+// observerTestWait is half the test's remaining time, or go test's default
+// ten minutes when the run has no deadline.
+func observerTestWait(t *testing.T) time.Duration {
+	if deadline, ok := t.Deadline(); ok {
+		return time.Until(deadline) / 2
+	}
+	return 10 * time.Minute
 }

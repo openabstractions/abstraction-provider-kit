@@ -6,7 +6,6 @@ import (
 	"context"
 	"io"
 	"os"
-	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/supervision"
 	identity "github.com/openabstractions/abstraction-identity"
@@ -73,13 +72,15 @@ func Boxes(string) ([]Entry, error) { return nil, sandbox.ErrUnsupported }
 func WithJobRoot(string, Entry, identity.Process, func(JobRoot) error) error {
 	return ErrJobRootUnavailable
 }
-func WaitForRoot(context.Context, string) bool                     { return false }
-func HoldAdmission(string) (*AdmissionHold, error)                 { return nil, sandbox.ErrUnsupported }
-func (*AdmissionHold) Publish([]string, []string) error            { return sandbox.ErrUnsupported }
-func (*AdmissionHold) Watch(func())                                {}
-func (*AdmissionHold) Close()                                      {}
-func (*AdmissionHold) Release()                                    {}
-func WaitForAdmission(string, string, time.Duration) (bool, error) { return false, nil }
+func WaitForRoot(context.Context, string) bool                    { return false }
+func HoldAdmission(string) (*AdmissionHold, error)                { return nil, sandbox.ErrUnsupported }
+func (*AdmissionHold) Publish([]string, []string, []string) error { return sandbox.ErrUnsupported }
+func (*AdmissionHold) Watch(func())                               {}
+func (*AdmissionHold) Close()                                     {}
+func (*AdmissionHold) Release()                                   {}
+func WaitForAdmission(context.Context, string, string, RuntimeWatch) (bool, error) {
+	return false, nil
+}
 
 // ConsoleGuard holds this process's console with the state it had before a
 // boxed program shared it. macOS and Linux will record the terminal's

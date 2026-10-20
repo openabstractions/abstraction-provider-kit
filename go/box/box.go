@@ -14,6 +14,7 @@
 package box
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -897,3 +898,17 @@ func AppBoxes(root, app string) (boxes []AppBox, skipped int, err error) {
 	slices.SortFunc(boxes, func(a, b AppBox) int { return strings.Compare(a.Workspace, b.Workspace) })
 	return boxes, skipped, nil
 }
+
+// ErrNotAdmitted is a box's start whose context ended while a runtime that
+// serves the root had not admitted the box.
+var ErrNotAdmitted = errors.New("box: the runtime has not admitted the box")
+
+// ErrAdmissionFailed is a box the runtime recorded as one it could not admit;
+// the runtime's log says why.
+var ErrAdmissionFailed = errors.New("box: the runtime could not admit the box")
+
+// RuntimeWatch is a box's start's view of the runtime that serves the root's
+// state. It returns nil when no runtime runs, or a channel that closes once
+// the runtime running at the call has stopped. ctx bounds what the watch
+// holds.
+type RuntimeWatch func(ctx context.Context) <-chan struct{}

@@ -93,7 +93,20 @@ func TestEngineLinesArePrivateRecordsOfTheProvider(t *testing.T) {
 			t.Fatalf("Output lacks %q", want)
 		}
 	}
-	if !strings.HasSuffix(log.Tail(), "after the long line") || !strings.Contains(log.Tail(), fixturePrompt+" (stdout)") {
+	// stdout and stderr drain through their own pipes, so the tail keeps
+	// each stream's lines in order and interleaves the two streams in the
+	// order their readers ran.
+	var stderrTail []string
+	stdoutTail := 0
+	for _, line := range strings.Split(log.Tail(), "\n") {
+		if line == "prompt: "+fixturePrompt+" (stdout)" {
+			stdoutTail++
+			continue
+		}
+		stderrTail = append(stderrTail, line)
+	}
+	if stdoutTail != 1 || len(stderrTail) != 3 || stderrTail[0] != "prompt: "+fixturePrompt+" (stderr)" ||
+		stderrTail[1] != strings.Repeat("x", lineBytes) || stderrTail[2] != "after the long line" {
 		t.Fatalf("tail %q", log.Tail())
 	}
 	if x.Output != log.Tail() {

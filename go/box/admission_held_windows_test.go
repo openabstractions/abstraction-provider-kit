@@ -25,7 +25,7 @@ func TestAdmissionPublishPassesAHeldRead(t *testing.T) {
 	}
 	defer h.Release()
 	defer h.Close()
-	if err := h.Publish([]string{"S-1-15-2-1"}, nil); err != nil {
+	if err := h.Publish([]string{"S-1-15-2-1"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, err := readAdmission(root)
@@ -37,7 +37,7 @@ func TestAdmissionPublishPassesAHeldRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reader.Close()
-	if err := h.Publish([]string{"S-1-15-2-2"}, nil); err != nil {
+	if err := h.Publish([]string{"S-1-15-2-2"}, nil, nil); err != nil {
 		t.Fatalf("publish while a start reads the record: %v", err)
 	}
 	var got admissionFile

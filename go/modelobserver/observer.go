@@ -28,7 +28,10 @@ type Reading struct {
 	Presence string
 }
 
-var unverifiedReadClient = &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+// unverifiedReadClient reads a server whose program cannot be proven. The
+// observation's context bounds each read; a product slower than a fixed
+// budget is still a responding server.
+var unverifiedReadClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 // presenceMode classifies capability before I/O. A supported proof failure
 // never changes this mode. Only loopback endpoint records qualify.
