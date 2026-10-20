@@ -28,7 +28,7 @@ func TestTheEndedPipeTellsTheCallerWhyItsLoanEnded(t *testing.T) {
 		if got.Outcome != lend2.LendOutcomeLent || got.Loan == nil || got.Ended == nil || *got.Ended == 0 {
 			t.Fatalf("Lend = %+v, want a loan with its ended pipe", got)
 		}
-		f := os.NewFile(uintptr(*got.Ended), "ended")
+		f := r.proc.take(*got.Ended, "ended")
 		t.Cleanup(func() { f.Close() })
 		return got, f
 	}
@@ -74,7 +74,7 @@ func TestTheEndedPipeTellsTheCallerWhyItsLoanEnded(t *testing.T) {
 		if mapped.Outcome != lend2.LendOutcomeLent || mapped.Ended == nil {
 			t.Fatalf("Lend of the mapping = %+v", mapped)
 		}
-		f := os.NewFile(uintptr(*mapped.Ended), "ended")
+		f := r.proc.take(*mapped.Ended, "ended")
 		t.Cleanup(func() { f.Close() })
 		lend(t, r)
 		r.l.mu.Lock()

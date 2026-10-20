@@ -477,10 +477,37 @@ func (s *selfProcess) Revoke(v uintptr) {
 	windows.CloseHandle(windows.Handle(v))
 }
 
-func (s *selfProcess) close() {
+// take hands lent value v to the test, which closes it: close then leaves
+// it alone, since the process may give its number to another handle.
+func (s *selfProcess) take(v int64, name string) *os.File {
+	s.handOver(v)
+	return os.NewFile(uintptr(v), name)
+}
+
+// handOver forgets values a receiver in the test closes itself.
+func (s *selfProcess) handOver(vs ...int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, v := range vs {
+		s.values = slices.DeleteFunc(s.values, func(x uintptr) bool { return x == uintptr(v) })
+	}
+}
+
+// close closes every value still lent to this process. A value that is no
+// longer an open handle was closed by someone else, and its number may by now
+// name another handle of the process: the test fails.
+func (s *selfProcess) close(t *testing.T) {
+	t.Helper()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, v := range s.values {
+		cur := windows.CurrentProcess()
+		var probe windows.Handle
+		if err := windows.DuplicateHandle(cur, windows.Handle(v), cur, &probe, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+			t.Errorf("lent value %#x was closed before the borrower's end: %v", v, err)
+			continue
+		}
+		windows.CloseHandle(probe)
 		windows.CloseHandle(windows.Handle(v))
 	}
 	s.values = nil
@@ -495,7 +522,7 @@ func TestLoansPagesAndReturnBelongToTheBorrowingProgram(t *testing.T) {
 	l := New(Options{Resolver: staticModels{model: {weights}}, Authorize: permitAll})
 	defer l.Close()
 	proc := &selfProcess{}
-	defer proc.close()
+	defer proc.close(t)
 	a, b := Caller{Program: `C:\oa\modelhostd.exe`, Process: proc}, Caller{Program: `C:\oa\pytorchd.exe`, Process: proc}
 	var ids []string
 	for _, c := range []Caller{a, b, a, a} {
@@ -538,7 +565,7 @@ func TestAHoldingAskedBackIsFilledAgain(t *testing.T) {
 	l := New(Options{Resolver: staticModels{model: {weights}}, Hold: held.hold, Memory: "memory", Authorize: permitAll})
 	defer l.Close()
 	proc := &selfProcess{}
-	defer proc.close()
+	defer proc.close(t)
 	c := Caller{Program: "p", Process: proc}
 	if got := l.Borrow(context.Background(), c, model, "engine", []loan.Delivery{loan.DeliveryMapping}, nil, ""); got.Outcome != loan.BorrowOutcomeLent {
 		t.Fatalf("Borrow = %+v", got)
@@ -564,7 +591,7 @@ func TestAHoldingAskedBackIsFilledAgain(t *testing.T) {
 	}
 	// The loan's lease end is in this process: closing it ends the loan and
 	// frees the section.
-	proc.close()
+	proc.close(t)
 	for {
 		if _, released := held.counts(); released == 1 {
 			break
@@ -612,7 +639,7 @@ func TestABorrowPastItsDeadlineDuringAFillIsBusyAndTheFillStops(t *testing.T) {
 	l := New(Options{Resolver: slowModels{staticModels{model: {weights}}, release}, Authorize: permitAll})
 	defer l.Close()
 	proc := &selfProcess{}
-	defer proc.close()
+	defer proc.close(t)
 	c := Caller{Program: "p", Process: proc}
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -658,7 +685,7 @@ func TestALoanPastTheBorrowersLimitIsUnavailable(t *testing.T) {
 	l := New(Options{Resolver: models, Authorize: permitAll})
 	defer l.Close()
 	proc := &selfProcess{}
-	defer proc.close()
+	defer proc.close(t)
 	a, b := Caller{Program: `C:\oa\modelhostd.exe`, Process: proc}, Caller{Program: `C:\oa\pytorchd.exe`, Process: proc}
 	borrow := func(c Caller, model string) loan.BorrowResult {
 		return l.Borrow(context.Background(), c, model, "engine", []loan.Delivery{loan.DeliveryMapping}, nil, "")

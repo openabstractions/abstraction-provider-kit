@@ -3,6 +3,7 @@
 package residency
 
 import (
+	"golang.org/x/sys/windows"
 	"os"
 	"sync"
 	"testing"
@@ -64,7 +65,7 @@ func TestAnEngineWaitsForEveryPromisedBlockOfItsRole(t *testing.T) {
 	if got.Outcome != lend2.LendOutcomeLent || got.Loan == nil || got.Ended == nil {
 		t.Fatalf("Lend while the fill runs = %+v", got)
 	}
-	ended := os.NewFile(uintptr(*got.Ended), "ended")
+	ended := r.proc.take(*got.Ended, "ended")
 	t.Cleanup(func() { ended.Close() })
 	var blocks []int64
 	for _, p := range got.Loan.Parts {
@@ -79,10 +80,20 @@ func TestAnEngineWaitsForEveryPromisedBlockOfItsRole(t *testing.T) {
 		t.Fatalf("the loan lends %d promised weights blocks over %d allocations; the test needs two or more, one per allocation", len(blocks), allocs)
 	}
 
-	// The document reaches the receiver on a pipe, as oa-loan:<N> does.
-	docRead, docWrite, err := os.Pipe()
-	if err != nil {
+	// The document reaches the receiver on a pipe, as oa-loan:<N> does. The
+	// receiver closes the read end and, at Release, every handle the loan
+	// names: none of them is the test's to close again.
+	var docReadHandle, docWriteHandle windows.Handle
+	if err := windows.CreatePipe(&docReadHandle, &docWriteHandle, nil, 0); err != nil {
 		t.Fatal(err)
+	}
+	docWrite := os.NewFile(uintptr(docWriteHandle), "loan document")
+	r.proc.handOver(got.Loan.Lease)
+	for _, p := range got.Loan.Parts {
+		r.proc.handOver(p.Handle)
+		if p.Ready != nil {
+			r.proc.handOver(*p.Ready)
+		}
 	}
 	go func() {
 		//unchecked: a receiver that stops reading early refuses the document
@@ -90,7 +101,7 @@ func TestAnEngineWaitsForEveryPromisedBlockOfItsRole(t *testing.T) {
 		docWrite.Close()
 	}()
 	ops := namingOps{reading: make(chan int64, len(blocks))}
-	received, err := lend2.ReceiveLoan(int64(docRead.Fd()), ops)
+	received, err := lend2.ReceiveLoan(int64(docReadHandle), ops)
 	if err != nil {
 		t.Fatalf("receive the loan: %v", err)
 	}

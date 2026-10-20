@@ -48,7 +48,7 @@ func TestAPromisePartCarriesItsRoleObjectsDigest(t *testing.T) {
 			close(gate)
 			t.Fatalf("a weights part lent while it fills: %+v; want a promise with its role object's digest %s and a ready pipe", p, m.weights.Digest)
 		}
-		f := os.NewFile(uintptr(*p.Ready), "ready")
+		f := r.proc.take(*p.Ready, "ready")
 		t.Cleanup(func() { f.Close() })
 		readies = append(readies, f)
 	}
@@ -56,7 +56,7 @@ func TestAPromisePartCarriesItsRoleObjectsDigest(t *testing.T) {
 		close(gate)
 		t.Fatalf("the loan %+v lends no promise part, or reads proven before its fill", got.Loan)
 	}
-	ended := os.NewFile(uintptr(*got.Ended), "ended")
+	ended := r.proc.take(*got.Ended, "ended")
 	t.Cleanup(func() { ended.Close() })
 
 	// A borrower that takes no promise is lent once the fill has ended.
@@ -199,7 +199,7 @@ func TestAFillThatFailsWhileTheSectionsArePlacedIsNeverPlaced(t *testing.T) {
 	if got.Outcome != lend2.LendOutcomeLent || got.Loan == nil || got.Ended == nil {
 		t.Fatalf("Lend after the first fill failed = %+v; want the model filled again and lent", got)
 	}
-	endedPipe := os.NewFile(uintptr(*got.Ended), "ended")
+	endedPipe := r.proc.take(*got.Ended, "ended")
 	t.Cleanup(func() { endedPipe.Close() })
 	var b [1]byte
 	if n, err := endedPipe.Read(b[:]); n != 1 || b[0] != 'p' {
@@ -212,7 +212,7 @@ func TestAFillThatFailsWhileTheSectionsArePlacedIsNeverPlaced(t *testing.T) {
 		}
 		if p.Ready != nil {
 			//unchecked: the test's copy of a ready pipe
-			os.NewFile(uintptr(*p.Ready), "ready").Close()
+			r.proc.take(*p.Ready, "ready").Close()
 		}
 	}
 	r.l.mu.Lock()
@@ -230,16 +230,16 @@ func TestAFillThatFailsWhileTheSectionsArePlacedIsNeverPlaced(t *testing.T) {
 // closes every ready pipe still waiting with no byte, writes no p, and ends
 // the loan as damaged: the ended pipe reads d.
 func TestAPromiseWhoseFillDiffersFromItsRecordEndsAsDamaged(t *testing.T) {
-	_, _, gate, got := lendWhileFilling(t, func(rec *modelfiles.SpanRecord) {
+	_, r, gate, got := lendWhileFilling(t, func(rec *modelfiles.SpanRecord) {
 		// Span 1 lies inside a device part, which the fill reads.
 		rec.Spans[1] = strings.Repeat("0", 64)
 	})
-	ended := os.NewFile(uintptr(*got.Ended), "ended")
+	ended := r.proc.take(*got.Ended, "ended")
 	t.Cleanup(func() { ended.Close() })
 	var readies []*os.File
 	for _, p := range got.Loan.Parts {
 		if p.Ready != nil {
-			f := os.NewFile(uintptr(*p.Ready), "ready")
+			f := r.proc.take(*p.Ready, "ready")
 			t.Cleanup(func() { f.Close() })
 			readies = append(readies, f)
 		}

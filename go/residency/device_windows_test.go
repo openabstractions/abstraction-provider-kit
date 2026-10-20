@@ -286,7 +286,7 @@ func newDeviceRigWith(t *testing.T, m deviceModel, change func(*Options)) *devic
 	r.l = New(o)
 	t.Cleanup(func() {
 		r.l.Close()
-		r.proc.close()
+		r.proc.close(t)
 		logMu.Lock()
 		ended = true
 		logMu.Unlock()
@@ -428,7 +428,7 @@ func TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts(t *testing.T) {
 	// loan ends, and ends both leases.
 	r.l.Close()
 	r.l.Return(r.caller, plain.Loan.ID)
-	r.proc.close()
+	r.proc.close(t)
 	deadline := time.Now().Add(10 * time.Second)
 	for r.dev.live() != 0 {
 		if time.Now().After(deadline) {
