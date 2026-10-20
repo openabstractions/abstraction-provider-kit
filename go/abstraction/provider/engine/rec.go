@@ -566,6 +566,7 @@ const (
 	LoanKindDeviceDmabuf      LoanKind = 8
 	LoanKindDeviceMetalShared LoanKind = 9
 	LoanKindPath              LoanKind = 10
+	LoanKindPromise           LoanKind = 11
 )
 
 // String returns v's exact wire word, or the empty string for an invalid value.
@@ -597,6 +598,8 @@ func (v LoanKind) WireName() (string, bool) {
 		return "device:metal_shared", true
 	case LoanKindPath:
 		return "path", true
+	case LoanKindPromise:
+		return "promise", true
 	}
 	return "", false
 }
@@ -624,6 +627,8 @@ func ParseLoanKind(word string) (LoanKind, bool) {
 		return LoanKindDeviceMetalShared, true
 	case "path":
 		return LoanKindPath, true
+	case "promise":
+		return LoanKindPromise, true
 	}
 	return LoanKind(0), false
 }
@@ -681,7 +686,7 @@ func (v *LoanKind) UnmarshalJSON(data []byte) error {
 
 // LoanKindValues returns every member of LoanKind in declaration order, in a new slice.
 func LoanKindValues() []LoanKind {
-	return []LoanKind{LoanKindMapping, LoanKindBytes, LoanKindDeviceVkNt, LoanKindDeviceVkFd, LoanKindDeviceHipIPC, LoanKindDeviceCudaVmm, LoanKindDeviceD3d12Heap, LoanKindDeviceDmabuf, LoanKindDeviceMetalShared, LoanKindPath}
+	return []LoanKind{LoanKindMapping, LoanKindBytes, LoanKindDeviceVkNt, LoanKindDeviceVkFd, LoanKindDeviceHipIPC, LoanKindDeviceCudaVmm, LoanKindDeviceD3d12Heap, LoanKindDeviceDmabuf, LoanKindDeviceMetalShared, LoanKindPath, LoanKindPromise}
 }
 
 // IsKnown reports whether v is a declared member of LoanKind.

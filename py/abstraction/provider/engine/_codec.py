@@ -167,6 +167,7 @@ class LoanKind(_StrEnum):
     DEVICE_DMABUF = "device:dmabuf"
     DEVICE_METAL_SHARED = "device:metal_shared"
     PATH = "path"
+    PROMISE = "promise"
 
 
 class Processor(_StrEnum):

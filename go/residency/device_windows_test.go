@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
 	res "github.com/openabstractions/abstraction-resource/go/client"
@@ -852,4 +854,50 @@ func TestALaterAllocationTheCardRefusesEndsTheFillAndLendsFromMemory(t *testing.
 	if standing := len(r.held.taken) - r.held.released; standing != 1 {
 		t.Fatalf("%d leases of %v stand, want the memory lease alone", standing, r.held.resources)
 	}
+}
+
+// TestAPageTheDiskDoesNotGiveIsThePiecesReadError fills a device holding
+// whose first view read faults, as a page the disk does not give does: the
+// copy's fault is recovered as that piece's read error, naming the file and
+// the offset, the fill stops, and the weights are lent from memory.
+func TestAPageTheDiskDoesNotGiveIsThePiecesReadError(t *testing.T) {
+	m := newDeviceModel(t)
+	// Reserved, never committed memory: reading it faults.
+	reserved, err := windows.VirtualAlloc(0, 64<<20, windows.MEM_RESERVE, windows.PAGE_NOACCESS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.VirtualFree(reserved, 0, windows.MEM_RELEASE)
+	var faults atomic.Int32
+	real := viewSource
+	viewSource = func(view uintptr, off int64) unsafe.Pointer {
+		if faults.Add(1) == 1 {
+			return real(reserved, off)
+		}
+		return real(view, off)
+	}
+	t.Cleanup(func() { viewSource = real })
+	var logged sync.Mutex
+	var lines []string
+	r := newDeviceRigWith(t, m, func(o *Options) {
+		next := o.Logf
+		o.Logf = func(format string, args ...any) {
+			logged.Lock()
+			lines = append(lines, fmt.Sprintf(format, args...))
+			logged.Unlock()
+			next(format, args...)
+		}
+	})
+	got := r.borrow(t, "engine-lease")
+	if got.Residence != loan.ResidenceMemory {
+		t.Fatalf("the loan %+v, want the weights lent from memory", got)
+	}
+	logged.Lock()
+	defer logged.Unlock()
+	for _, line := range lines {
+		if strings.Contains(line, "lent from memory") && strings.Contains(line, "did not give the page") && strings.Contains(line, m.weights.Extent.Path+" at offset ") {
+			return
+		}
+	}
+	t.Fatalf("no log line names the piece's read error with its file and offset:\n%s", strings.Join(lines, "\n"))
 }

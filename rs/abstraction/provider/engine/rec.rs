@@ -335,11 +335,12 @@ pub enum LoanKind {
     DeviceDmabuf,
     DeviceMetalShared,
     Path,
+    Promise,
 }
 
 impl LoanKind {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 10] = [Self::Mapping, Self::Bytes, Self::DeviceVkNt, Self::DeviceVkFd, Self::DeviceHipIpc, Self::DeviceCudaVmm, Self::DeviceD3d12Heap, Self::DeviceDmabuf, Self::DeviceMetalShared, Self::Path];
+    pub const ALL: [Self; 11] = [Self::Mapping, Self::Bytes, Self::DeviceVkNt, Self::DeviceVkFd, Self::DeviceHipIpc, Self::DeviceCudaVmm, Self::DeviceD3d12Heap, Self::DeviceDmabuf, Self::DeviceMetalShared, Self::Path, Self::Promise];
 
     /// The member's name on the wire.
     pub fn as_str(self) -> &'static str {
@@ -354,6 +355,7 @@ impl LoanKind {
             Self::DeviceDmabuf => "device:dmabuf",
             Self::DeviceMetalShared => "device:metal_shared",
             Self::Path => "path",
+            Self::Promise => "promise",
         }
     }
 
@@ -370,6 +372,7 @@ impl LoanKind {
             "device:dmabuf" => Some(Self::DeviceDmabuf),
             "device:metal_shared" => Some(Self::DeviceMetalShared),
             "path" => Some(Self::Path),
+            "promise" => Some(Self::Promise),
             _ => None,
         }
     }

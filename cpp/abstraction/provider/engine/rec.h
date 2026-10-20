@@ -153,6 +153,7 @@ enum class LoanKind : std::int32_t {
     DeviceDmabuf = 8,
     DeviceMetalShared = 9,
     Path = 10,
+    Promise = 11,
 };
 
 // The member's name on the wire; empty for a value that names no member.
@@ -168,6 +169,7 @@ inline constexpr std::string_view wire_name(LoanKind value) {
         case LoanKind::DeviceDmabuf: return "device:dmabuf";
         case LoanKind::DeviceMetalShared: return "device:metal_shared";
         case LoanKind::Path: return "path";
+        case LoanKind::Promise: return "promise";
     }
     return {};
 }
@@ -184,6 +186,7 @@ inline std::optional<LoanKind> parse_loan_kind(std::string_view name) {
     if (name == "device:dmabuf") return LoanKind::DeviceDmabuf;
     if (name == "device:metal_shared") return LoanKind::DeviceMetalShared;
     if (name == "path") return LoanKind::Path;
+    if (name == "promise") return LoanKind::Promise;
     return std::nullopt;
 }
 
@@ -193,7 +196,7 @@ inline constexpr bool operator!=(LoanKind value, std::string_view name) { return
 inline constexpr bool operator==(std::string_view name, LoanKind value) { return wire_name(value) == name; }
 inline constexpr bool operator!=(std::string_view name, LoanKind value) { return wire_name(value) != name; }
 
-inline const std::vector<std::string> kLoanKindNames = {"mapping", "bytes", "device:vk_nt", "device:vk_fd", "device:hip_ipc", "device:cuda_vmm", "device:d3d12_heap", "device:dmabuf", "device:metal_shared", "path"};
+inline const std::vector<std::string> kLoanKindNames = {"mapping", "bytes", "device:vk_nt", "device:vk_fd", "device:hip_ipc", "device:cuda_vmm", "device:d3d12_heap", "device:dmabuf", "device:metal_shared", "path", "promise"};
 
 enum class Processor : std::int32_t {
     Gpu = 1,

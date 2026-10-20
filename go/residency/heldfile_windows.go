@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"unsafe"
@@ -25,9 +26,9 @@ const fileSectionSDDL = "D:P(A;;0x5;;;OW)"
 // life (KIT-MR9): opened with FILE_SHARE_READ alone, so no process writes,
 // renames or deletes it while it is held, on a local volume, with one
 // read-only file-backed section of the whole file that the weights mapping
-// part lends. Reads go through unbuffered region readers, one per reading
-// goroutine, so the file cache keeps no copy of the bytes the lender
-// uploads (INF-MS8).
+// part lends. A fill reads each piece through a view of that section
+// (readPiece); other reads go through unbuffered region readers, one per
+// reading goroutine.
 type heldFile struct {
 	extent  modelfiles.Extent
 	file    windows.Handle
@@ -156,6 +157,87 @@ func (f *heldFile) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+// readPiece fills p with the object's bytes at off in one copy, from a view
+// of the held section made for this piece alone: the memory manager reads
+// the piece in large reads (PrefetchVirtualMemory) and the copy takes it,
+// and unmapping the view leaves its pages to the standby list, out of this
+// process's working set. While a section of a file exists, reads that
+// bypass the file cache may first have the cache flushed for their range,
+// and run several times slower. A view or prefetch the system refuses, or a
+// held file without a section, reads through the unbuffered region reader
+// as before. A page the disk does not give arrives as a fault in the copy;
+// it is this piece's read error, naming the file and the offset.
+func (f *heldFile) readPiece(p []byte, off int64) error {
+	pos := f.extent.Offset + off
+	start := pos &^ (viewGranularity - 1)
+	size := uintptr(pos - start + int64(len(p)))
+	// The view is mapped while the lock keeps the section handle open: a
+	// handle closed meanwhile could name another object by the same value.
+	f.mu.Lock()
+	section, closed := f.section, f.closed
+	var view uintptr
+	err := errors.New("residency: no section to map")
+	if !closed && section != 0 && prefetchVirtualMemory.Find() == nil {
+		view, err = windows.MapViewOfFile(section, windows.FILE_MAP_READ, uint32(start>>32), uint32(start), size)
+	}
+	f.mu.Unlock()
+	if closed {
+		return errors.New("residency: the weights file is no longer held")
+	}
+	if err != nil {
+		_, err := f.ReadAt(p, off)
+		return err
+	}
+	//unchecked: unmapping this lender's own view
+	defer windows.UnmapViewOfFile(view)
+	entry := memoryRangeEntry{address: view, size: size}
+	if ok, _, _ := prefetchVirtualMemory.Call(uintptr(windows.CurrentProcess()), 1, uintptr(unsafe.Pointer(&entry)), 0); ok == 0 {
+		_, err := f.ReadAt(p, off)
+		return err
+	}
+	if err := copyView(p, viewSource(view, pos-start)); err != nil {
+		return fmt.Errorf("%s at offset %d: %w", f.extent.Path, pos, err)
+	}
+	return nil
+}
+
+// viewGranularity is the system's allocation granularity, which a view's
+// file offset is a multiple of.
+const viewGranularity = 64 << 10
+
+// memoryRangeEntry is WIN32_MEMORY_RANGE_ENTRY.
+type memoryRangeEntry struct {
+	address uintptr
+	size    uintptr
+}
+
+var prefetchVirtualMemory = windows.NewLazySystemDLL("kernel32.dll").NewProc("PrefetchVirtualMemory")
+
+// viewSource is the address of the byte at off of a view; a test points
+// it at memory that faults.
+var viewSource = func(view uintptr, off int64) unsafe.Pointer {
+	return unsafe.Add(*(*unsafe.Pointer)(unsafe.Pointer(&view)), off)
+}
+
+// copyView copies len(p) bytes from src. A fault while reading src, a page
+// the disk did not give (EXCEPTION_IN_PAGE_ERROR) or an address that is
+// not mapped, is answered as an error: the runtime turns it into a panic
+// this goroutine recovers.
+func copyView(p []byte, src unsafe.Pointer) (err error) {
+	defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+	defer func() {
+		if r := recover(); r != nil {
+			fault, ok := r.(interface{ Addr() uintptr })
+			if !ok {
+				panic(r)
+			}
+			err = fmt.Errorf("the disk did not give the page at address %#x: %v", fault.Addr(), r)
+		}
+	}()
+	copy(p, unsafe.Slice((*byte)(src), len(p)))
+	return nil
+}
+
 func (f *heldFile) reader() (*modelfiles.RegionReader, error) {
 	f.mu.Lock()
 	if f.closed {
@@ -196,10 +278,13 @@ func (f *heldFile) Close() {
 		//unchecked: closing this lender's own reader
 		r.Close()
 	}
-	if f.section != 0 {
+	f.mu.Lock()
+	section := f.section
+	f.section = 0
+	f.mu.Unlock()
+	if section != 0 {
 		//unchecked: closing this lender's own section handle
-		windows.CloseHandle(f.section)
-		f.section = 0
+		windows.CloseHandle(section)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

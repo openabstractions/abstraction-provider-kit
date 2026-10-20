@@ -223,10 +223,7 @@ func TestIdleStrangersLeaveTheLauncherServed(t *testing.T) {
 // would hold the connection past the test's deadline. The engine keeps
 // serving.
 func TestAnOversizeHeaderIsRefusedBeforeTheBody(t *testing.T) {
-	deadline, ok := t.Deadline()
-	if !ok {
-		deadline = time.Now().Add(10 * time.Minute)
-	}
+	deadline := probeDeadline(t)
 	e := startProbe(t, "0", strconv.FormatInt(time.Until(deadline).Milliseconds()+60000, 10))
 	for _, header := range []uint32{1<<20 + 1, 0x80000000 | (1<<20 + 1)} {
 		c := e.dial(t)
@@ -280,4 +277,53 @@ func TestOnlyAnInheritedListenerIsServed(t *testing.T) {
 			t.Errorf("%s: exit %d (%v), output %q", argument, code, err, out)
 		}
 	}
+}
+
+// The C++ receiver ends a request only after its stalled-I/O limit
+// passes without a byte. A request whose bytes keep arriving outlives that
+// limit several times over and is answered; a request that stops sending
+// ends with the connection and reaches no handler.
+func TestASlowRequestIsReadAndAStalledOneEnds(t *testing.T) {
+	// The probe's stalled-I/O limit, set by its third argument.
+	const ioIdle = 400 * time.Millisecond
+	e := startProbe(t, "0", strconv.FormatInt(ioIdle.Milliseconds(), 10))
+	body := []byte("slow request")
+	c := e.dial(t)
+	if _, err := c.Write(word(uint32(len(body)))); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	for _, b := range body {
+		if _, err := c.Write([]byte{b}); err != nil {
+			t.Fatalf("the receiver stopped reading a request that kept moving: %v", err)
+		}
+		time.Sleep(ioIdle / 3)
+	}
+	header := readWord(t, c)
+	if got := readBody(t, c, header&0x3FFFFFFF); got != "echo:slow request" {
+		t.Fatalf("the slow request was answered %q", got)
+	}
+	if took := time.Since(started); took < 3*ioIdle {
+		t.Fatalf("the slow request took %v, under three stalled-I/O limits", took)
+	}
+	stalled := e.dial(t)
+	if _, err := stalled.Write(append(word(uint32(len(body))), body[:2]...)); err != nil {
+		t.Fatal(err)
+	}
+	ended(t, stalled, probeDeadline(t))
+	if got := e.exchange(t, "count"); got != "1" {
+		t.Fatalf("handler calls after the stalled request: %s, want 1", got)
+	}
+}
+
+// noTestDeadline is the limit a probe test takes when go test runs without
+// -timeout: go test's own default of 10 minutes.
+const noTestDeadline = 10 * time.Minute
+
+// probeDeadline is the test's deadline, or go test's default limit from now.
+func probeDeadline(t *testing.T) time.Time {
+	if deadline, ok := t.Deadline(); ok {
+		return deadline
+	}
+	return time.Now().Add(noTestDeadline)
 }

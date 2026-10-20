@@ -30,7 +30,9 @@ func PrepareStateFolder(request string, resolve func(string) (string, error), re
 // the refusal so an explicit operation cannot silently target another folder.
 func ResolveStateFolder(request string, resolve func(string) (string, error), report func(error)) (string, error) {
 	dir, err := resolveLocalStateFolder(request, resolve)
-	if request != "" && report != nil && errors.Is(err, identity.ErrNotLocalPath) {
+	// Only a refused folder falls back to the default; a folder whose volume
+	// did not answer returns its error.
+	if request != "" && report != nil && errors.Is(err, identity.ErrNotLocalPath) && !errors.Is(err, identity.ErrLocalityUnknown) {
 		report(fmt.Errorf("%q: provider state must be on this machine's own disk", request))
 		return resolveLocalStateFolder("", resolve)
 	}

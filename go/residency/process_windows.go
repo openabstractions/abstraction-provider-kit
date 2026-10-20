@@ -23,6 +23,30 @@ const backing = loan.BackingSection
 // pipe's write end may do; the engine only holds it and closes it.
 const leaseAccess = 0x120116
 
+// endedAccess is FILE_GENERIC_READ, what the borrower's copy of a loan's
+// ended pipe may do: read its cause byte.
+const endedAccess = 0x120089
+
+// lenderPipe is os.Pipe with neither end inheritable: Go's pipe on Windows
+// makes both ends inheritable, and a process this one starts must never
+// hold the write end the lender alone may write.
+func lenderPipe() (r, w *os.File, err error) {
+	r, w, err = os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, f := range []*os.File{r, w} {
+		if err := windows.SetHandleInformation(windows.Handle(f.Fd()), windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+			//unchecked: a pipe given up before any use
+			r.Close()
+			//unchecked: a pipe given up before any use
+			w.Close()
+			return nil, nil, err
+		}
+	}
+	return r, w, nil
+}
+
 // borrower is the borrowing process, opened by the process id the
 // transport bound to the call. The binding holds that process's handle for
 // the call's lifetime, so the id cannot name a successor while it is open

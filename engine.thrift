@@ -1,4 +1,7 @@
 namespace * abstraction.provider.engine
+// oa-engine.json, an engine package's manifest: the package's builder writes
+// it, and OA's installer and model host read it to install and launch the
+// engine.
 // Engine packages (provider kit CONTRACT.md "Engine packages", KIT-PK1..PK3;
 // designs/0.9.0/engine-adoption.md section 3.3; architect rulings 2026-11-24
 // item 46, point 3, as item 47 amends it). An engine package carries one
@@ -30,9 +33,10 @@ typedef string Sha256(length="64..64",pattern="ascii_lower_token")
 typedef string ProfileKey(length="1..64",pattern="ascii_name")
 // A resource cost unit word of RES-L9.
 typedef string CostUnit(length="1..64",pattern="ascii_name")
-// One command-line word.
+// A request extension key the engine examines.
 typedef string ExtensionKey(length="1..128",pattern="no_control")
 
+// One command-line word.
 typedef string ArgumentWord(length="1..1024",pattern="no_control")
 // An EngineFact.id an engine package provides.
 typedef string EngineID(length="1..64",pattern="no_control")
@@ -55,8 +59,9 @@ enum Kit { 1: llamacpp 2: sdcpp 3: whispercpp 4: kokoro 5: torch }(unknown="refu
 enum EngineBackend { 1: vulkan 2: hip 3: cuda 4: metal 5: cpu 6: npu }(unknown="refuse",reader="act")
 // LoanKind is one way a part reaches the engine, as loan.thrift's Delivery
 // and DeviceHandle spell it, or path: a read-only grant on the verified
-// files.
-enum LoanKind { 1: mapping 2: bytes 3: device_vk_nt(wire="device:vk_nt") 4: device_vk_fd(wire="device:vk_fd") 5: device_hip_ipc(wire="device:hip_ipc") 6: device_cuda_vmm(wire="device:cuda_vmm") 7: device_d3d12_heap(wire="device:d3d12_heap") 8: device_dmabuf(wire="device:dmabuf") 9: device_metal_shared(wire="device:metal_shared") 10: path }(unknown="refuse",reader="act")
+// files. promise: the engine can take a part before its bytes have arrived
+// and waits on its ready pipe.
+enum LoanKind { 1: mapping 2: bytes 3: device_vk_nt(wire="device:vk_nt") 4: device_vk_fd(wire="device:vk_fd") 5: device_hip_ipc(wire="device:hip_ipc") 6: device_cuda_vmm(wire="device:cuda_vmm") 7: device_d3d12_heap(wire="device:d3d12_heap") 8: device_dmabuf(wire="device:dmabuf") 9: device_metal_shared(wire="device:metal_shared") 10: path 11: promise }(unknown="refuse",reader="act")
 // Processor is the device whose memory a launch leases.
 enum Processor { 1: gpu 2: cpu 3: npu }(unknown="refuse",reader="act")
 

@@ -21,7 +21,7 @@ import (
 	"github.com/openabstractions/abstraction-provider-kit/go/engineproc"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelbytes"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
-	"github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 	"golang.org/x/sys/windows"
 )
 
@@ -34,7 +34,7 @@ import (
 //
 // OA_FUZZ_LLAMA_SERVER names llama-server.exe of an OA build alone in its
 // folder (a CPU-only copy keeps the GPU idle). OA_FUZZ_MODEL, when set, is a
-// small real GGUF: its cases load it from a loan (mmap and --no-mmap) and
+// small real GGUF: its cases load it from a loan (mmap and --load-mode none) and
 // refuse truncated regions of it.
 func TestLlamaServerLoanFuzz(t *testing.T) {
 	program := os.Getenv("OA_FUZZ_LLAMA_SERVER")
@@ -125,7 +125,7 @@ func (e *fuzzEnv) add(h windows.Handle) int64 {
 // section, and the lease.
 func (e *fuzzEnv) good() *loan.Loan {
 	b := loan.BackingSection
-	return &loan.Loan{ID: "loan-fuzz", Model: digestOf([]byte("model")), Lease: int64(e.lease), Residence: loan.ResidenceMemory, Proven: true,
+	return &loan.Loan{ID: "loan-fuzz", Object: "fuzz", Program: "llama-server", Lease: int64(e.lease), Residence: loan.ResidenceMemory, Proven: true,
 		Parts: []loan.Part{{Role: "weights", Digest: e.wdigest, Length: e.wlen, Delivery: loan.DeliveryMapping, Backing: &b, Handle: int64(e.weights)}}}
 }
 
@@ -556,7 +556,7 @@ func (z *loanFuzz) cases() []fuzzCase {
 	edit("no backing", refusedWord("kind_absent"), func(e *fuzzEnv, l *loan.Loan) { l.Parts[0].Backing = nil })
 	edit("duplicate weights role", refusedWord("duplicate"), func(e *fuzzEnv, l *loan.Loan) { l.Parts = append(l.Parts, l.Parts[0]) })
 	edit("no weights role", "carries no mapped weights part", func(e *fuzzEnv, l *loan.Loan) { l.Parts[0].Role = "projector" })
-	edit("weights delivered as bytes", "carries no mapped weights part", func(e *fuzzEnv, l *loan.Loan) { l.Parts[0].Delivery = loan.DeliveryBytes })
+	edit("weights delivered as a stream", "carries no mapped weights part", func(e *fuzzEnv, l *loan.Loan) { l.Parts[0].Delivery, l.Parts[0].Backing = loan.DeliveryStream, nil })
 	edit("weights delivered to a device", "the model loan was refused", func(e *fuzzEnv, l *loan.Loan) {
 		d := loan.DeviceHandleVkNt
 		l.Parts[0].Delivery, l.Parts[0].Device, l.Parts[0].Backing = loan.DeliveryDevice, &d, nil
@@ -733,7 +733,7 @@ func readOnlyFile(e *fuzzEnv, data []byte, access uint32) windows.Handle {
 	return h
 }
 
-// realModelCases lend a real GGUF: whole (mmap and --no-mmap), and regions
+// realModelCases lend a real GGUF: whole (mmap and --load-mode none), and regions
 // of it the loader must refuse.
 func realModelCases(t *testing.T, data []byte) []fuzzCase {
 	dataStart, err := ggufDataStart(data)
@@ -746,11 +746,27 @@ func realModelCases(t *testing.T, data []byte) []fuzzCase {
 		}}
 	}
 	n := int64(len(data))
+	// The model 16 bytes into its section: its region starts off ggml's
+	// 32-byte boundary, which the engine refuses under every load mode.
+	shifted := append(make([]byte, 16), data...)
+	misaligned := func(name string, extra ...string) fuzzCase {
+		return fuzzCase{name: "model " + name, weights: shifted, want: "32-byte boundary", extra: extra, doc: func(e *fuzzEnv) []byte {
+			return e.enc(func(l *loan.Loan) { l.Parts[0].Offset, l.Parts[0].Length, l.Parts[0].Digest = 16, n, digestOf(data) })
+		}}
+	}
 	return []fuzzCase{
+		misaligned("whole from section offset 16"),
+		misaligned("whole from section offset 16, --load-mode none", "--load-mode", "none"),
 		{name: "model whole, mmap", weights: data, ready: true, want: "loading model 'oa-loan:", bound: 5 * time.Minute},
-		{name: "model whole, --no-mmap", weights: data, ready: true, want: "loading model 'oa-loan:", extra: []string{"--no-mmap"}, bound: 5 * time.Minute},
+		// A lent model is mapped already: its CPU tensors stay where they lie
+		// whatever the load mode, with no copy into a buffer of the engine's.
+		{name: "model whole, --load-mode none", weights: data, ready: true, want: "CPU_Mapped model buffer size", extra: []string{"--load-mode", "none", "--log-verbosity", "4"}, bound: 5 * time.Minute},
+		// A table read row by row (--lazy-mode on) reads its rows from the
+		// lent region; its warm-up batch reads rows ahead there too.
+		{name: "model whole, --lazy-mode on", weights: data, ready: true, want: "loading model 'oa-loan:", extra: []string{"--lazy-mode", "on"}, bound: 5 * time.Minute},
+		{name: "model whole, --load-mode none --lazy-mode on", weights: data, ready: true, want: "loading model 'oa-loan:", extra: []string{"--load-mode", "none", "--lazy-mode", "on"}, bound: 5 * time.Minute},
 		region("half the file", "data is not within the file bounds", 0, n/2),
-		region("half the file, --no-mmap", "data is not within the file bounds", 0, n/2),
+		region("half the file, --load-mode none", "data is not within the file bounds", 0, n/2),
 		region("one byte short", "data is not within the file bounds", 0, n-1),
 		region("header and tensor table only", "data is not within the file bounds", 0, int64(dataStart)),
 		region("first 4 KiB", "the loaned weights are not a GGUF model", 0, 4096),

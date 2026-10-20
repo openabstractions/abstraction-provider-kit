@@ -154,7 +154,7 @@ func (h *Host) Serve(ctx context.Context) error {
 			defer h.workers.Done()
 			defer release()
 			defer conn.Close()
-			callCtx, cancel := context.WithTimeout(h.ctx, LoanCallBudget)
+			callCtx, cancel := context.WithCancel(h.ctx)
 			defer cancel()
 			call, err := listen.ReceiveFramed(callCtx, conn, listen.Program, MaxFrameBytes)
 			if call != nil {

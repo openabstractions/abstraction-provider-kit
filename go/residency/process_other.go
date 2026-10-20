@@ -17,6 +17,12 @@ const backing = loan.BackingMemfd
 // leaseAccess is unused outside Windows: a descriptor carries no access mask.
 const leaseAccess = 0
 
+// endedAccess is unused outside Windows, like leaseAccess.
+const endedAccess = 0
+
+// lenderPipe is os.Pipe, whose descriptors Go opens close-on-exec.
+func lenderPipe() (r, w *os.File, err error) { return os.Pipe() }
+
 // borrower places descriptors in the borrowing process. Linux has no
 // primitive that pushes a descriptor into another process; the identity
 // transport would carry it with SCM_RIGHTS, which it does not yet do.

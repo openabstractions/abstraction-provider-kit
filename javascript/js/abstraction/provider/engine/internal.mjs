@@ -146,6 +146,7 @@ export const LoanKind = Object.freeze({
   DeviceDmabuf: "device:dmabuf",
   DeviceMetalShared: "device:metal_shared",
   Path: "path",
+  Promise: "promise",
 });
 
 export const Processor = Object.freeze({
@@ -448,7 +449,7 @@ function writePartShape(out, v, depth) {
   { const n = v.loans.length; if (n > 16) throw new Refusal("bad_value",0); }
     for (const item of v.loans) {
         if (typeof item !== "string") throw new Refusal("wrong_type",0);
-        if (item !== "mapping" && item !== "bytes" && item !== "device:vk_nt" && item !== "device:vk_fd" && item !== "device:hip_ipc" && item !== "device:cuda_vmm" && item !== "device:d3d12_heap" && item !== "device:dmabuf" && item !== "device:metal_shared" && item !== "path") throw new Refusal("bad_enum",0);
+        if (item !== "mapping" && item !== "bytes" && item !== "device:vk_nt" && item !== "device:vk_fd" && item !== "device:hip_ipc" && item !== "device:cuda_vmm" && item !== "device:d3d12_heap" && item !== "device:dmabuf" && item !== "device:metal_shared" && item !== "path" && item !== "promise") throw new Refusal("bad_enum",0);
     }
   out.byte(0x7b);
   out.byte(0x0a);
@@ -1548,7 +1549,7 @@ function readPartShape(r) {
   { const n = v.loans.length; if (n > 16) throw r.refuse("bad_value"); }
     for (const item of v.loans) {
         if (typeof item !== "string") throw new Refusal("wrong_type",0);
-        if (item !== "mapping" && item !== "bytes" && item !== "device:vk_nt" && item !== "device:vk_fd" && item !== "device:hip_ipc" && item !== "device:cuda_vmm" && item !== "device:d3d12_heap" && item !== "device:dmabuf" && item !== "device:metal_shared" && item !== "path") throw new Refusal("bad_enum",0);
+        if (item !== "mapping" && item !== "bytes" && item !== "device:vk_nt" && item !== "device:vk_fd" && item !== "device:hip_ipc" && item !== "device:cuda_vmm" && item !== "device:d3d12_heap" && item !== "device:dmabuf" && item !== "device:metal_shared" && item !== "path" && item !== "promise") throw new Refusal("bad_enum",0);
     }
   return v;
 }

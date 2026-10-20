@@ -45,22 +45,7 @@ func fillAllocations(ctx context.Context, d *deviceForm, src io.ReaderAt, record
 	defer debug.FreeOSMemory()
 	p := d.part
 	n := spanCount(p.Length)
-	var want [][sha256.Size]byte
-	if records != nil {
-		// A record is trusted for the file it was made from: a file changed
-		// while nobody held it reads another binding and is proven again.
-		if rec, ok := records.Lookup(p.Digest); ok && rec.Length == p.Length && int64(len(rec.Spans)) == n && rec.Holds(d.binding) {
-			want = make([][sha256.Size]byte, n)
-			for i, s := range rec.Spans {
-				b, err := hex.DecodeString(s)
-				if err != nil || len(b) != sha256.Size {
-					want = nil
-					break
-				}
-				want[i] = [sha256.Size]byte(b)
-			}
-		}
-	}
+	want, _ := recordFor(records, p, d.binding)
 	// A recorded object's lanes start and end on span edges; an
 	// unrecorded one's on chunk edges, so every chunk that holds a device
 	// byte has all its spans read for the re-check's chunk digest.
@@ -91,6 +76,30 @@ func fillAllocations(ctx context.Context, d *deviceForm, src io.ReaderAt, record
 }
 
 func spanCount(length int64) int64 { return (length + spanBytes - 1) / spanBytes }
+
+// recordFor answers the span digests OA's record holds for p's object, when
+// the record is trusted for the file binding names: a file changed while
+// nobody held it reads another binding and is proven again. records may be
+// nil.
+func recordFor(records *modelfiles.SpanRecords, p Part, binding string) ([][sha256.Size]byte, bool) {
+	if records == nil {
+		return nil, false
+	}
+	n := spanCount(p.Length)
+	rec, ok := records.Lookup(p.Digest)
+	if !ok || rec.Length != p.Length || int64(len(rec.Spans)) != n || !rec.Holds(binding) {
+		return nil, false
+	}
+	want := make([][sha256.Size]byte, n)
+	for i, s := range rec.Spans {
+		b, err := hex.DecodeString(s)
+		if err != nil || len(b) != sha256.Size {
+			return nil, false
+		}
+		want[i] = [sha256.Size]byte(b)
+	}
+	return want, true
+}
 
 // fillTimes sums, over every fill stream, the time spent reading, uploading
 // and hashing, for the fill's one log line.
@@ -329,7 +338,7 @@ func fillLaneOf(d *deviceForm, src io.ReaderAt, r fillLane, buf []byte, put func
 		hi := min(lo+fillPiece, r.hi)
 		b := buf[:hi-lo]
 		began := time.Now()
-		if _, err := src.ReadAt(b, lo); err != nil {
+		if err := readPiece(src, b, lo); err != nil {
 			return nil, fmt.Errorf("residency: reading %d bytes at %d: %w", len(b), lo, err)
 		}
 		read := time.Now()
@@ -357,7 +366,24 @@ func fillLaneOf(d *deviceForm, src io.ReaderAt, r fillLane, buf []byte, put func
 		}
 	}
 	a.digest = "sha256:" + hex.EncodeToString(part.Sum(nil))
+	d.laneFilled(a)
 	return nil, nil
+}
+
+// pieceReader reads a fill's piece in one copy into p. The held file reads
+// it through a view of its section (heldFile.readPiece).
+type pieceReader interface {
+	readPiece(p []byte, off int64) error
+}
+
+// readPiece fills b with src's bytes at off: through src's own piece read
+// when it has one, else ReadAt.
+func readPiece(src io.ReaderAt, b []byte, off int64) error {
+	if r, ok := src.(pieceReader); ok {
+		return r.readPiece(b, off)
+	}
+	_, err := src.ReadAt(b, off)
+	return err
 }
 
 // proveBehind reads the whole object in order on a background-priority

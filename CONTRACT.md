@@ -1819,6 +1819,17 @@ continuation names a page position the lender keeps for its caller, the
 latest 4,096 of them; one it does not keep, or another program's, is
 `invalid`.
 
+A `lend@2` loan carries its ended pipe (storage STO-L11): the lender keeps
+the only write end and places the read end in the caller's process alone.
+A loan the ledger ends gets the cause byte `r`, then end of file. A lender
+whose proof finds a lent object's bytes other than its digest ends every
+loan of that object in its ledger, whether or not its borrowers could be
+asked to yield. It writes the cause byte `d` to each loan's `ended` pipe and
+closes it, and asks the borrowers through `YieldBorrowers` when a resource
+service is present (`TestTheEndedPipeTellsTheCallerWhyItsLoanEnded`).
+A lender that answers `already_lent` places a new duplicate of that loan's
+existing `ended` read end in the caller; one loan has one ended pipe.
+
 **[KIT-MR7] The borrow right.** `abstraction.storage/borrow` on resource
 `model:<manifest id>` is in the compiled rights catalogue
 (abstraction-facade `go/grants`, storage `RIGHTS.json`), declared by
@@ -1863,7 +1874,14 @@ mapping alone, and a loan carries at most 128 parts, so device parts past
 that bound are left to the mapping. One pass fills the allocations from the
 file through the staging buffer and hashes the object's digest, which must
 equal the published digest or the model gets no device form, each 64 MiB
-chunk's digest (KIT-MR11) and each part's digest. A loan of a device
+chunk's digest (KIT-MR11) and each part's digest. The fill reads each piece
+of the file once, into its own buffer, and uploads and hashes that buffer:
+the bytes uploaded are the bytes hashed. It reads a piece through a view of
+the held section made for that piece alone, prefetched and unmapped after,
+and through the unbuffered region reader where the system refuses the view
+or the prefetch; a page the disk does not give is that piece's read error,
+naming the file and the offset. Each allocation is made as the fill runs,
+and a part is read once its own allocation is made. A loan of a device
 holding carries the weights mapping and one part per allocation with
 `delivery` `device`, `device` `vk_nt`, no `backing`, `offset` and `length`
 in the role's coordinates, `writable` false and the digest of its own
@@ -1875,9 +1893,27 @@ freed once it is given up and its last loan has ended: its allocations, its
 held file and its card lease. Asserted by
 `TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts`,
 `TestAModelWithNoTensorTableIsLentFromMemory`,
-`TestAFileOpenForWritingGetsNoDeviceForm` and, on the GPU with
+`TestAFileOpenForWritingGetsNoDeviceForm`,
+`TestAPartIsReadOnceItsOwnAllocationIsMade`,
+`TestALaterAllocationTheCardRefusesEndsTheFillAndLendsFromMemory`,
+`TestAPageTheDiskDoesNotGiveIsThePiecesReadError` and, on the GPU with
 `OA_LIVE_VULKAN=1`, residencyd's
 `TestLiveDeviceHoldingLendsReadOnlyDevicePartsAndRepairsDamage`.
+
+A `lend@2` borrower whose `accepts` lists `promise` is lent a recorded
+object on a file with a change journal once every allocation is made
+(storage STO-L10). Each allocation still filling is a `promise` part with
+its role object's digest and a ready pipe. The lender writes the ready byte
+when the allocation's spans have matched the record, and `p` on the loan's
+ended pipe once every promise part has. Bytes other than the record's end
+the loan with `d`. Any other failure closes the waiting ready pipes with no
+byte and gives the holding up, at its placement when the fill ends first.
+A borrower that does not accept `promise` is lent once the fill has ended.
+A promise part lies in a fresh allocation, which Windows hands out zeroed;
+a lender that reuses an allocation for one zeroes it before the loan.
+Asserted by `TestAPromisePartCarriesItsRoleObjectsDigest`,
+`TestAPromiseWhoseFillDiffersFromItsRecordEndsAsDamaged` and
+`TestAFillThatFailsWhileTheSectionsArePlacedIsNeverPlaced`.
 
 **[KIT-MR10] Device parts are read only.** A read-only import of an
 exported allocation uses the exporter's memory (`research/loans-2b/README.md`),

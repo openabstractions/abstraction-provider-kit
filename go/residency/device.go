@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,6 +98,9 @@ type deviceForm struct {
 	// part in order and reads into each part as soon as its own allocation
 	// is made. Without it every allocation is made before the fill.
 	allocate func(*deviceAlloc) error
+	// promise is the fill of a form lent while it is filled (promise.go),
+	// nil for a form filled before its first loan.
+	promise *promiseFill
 	// proven is set once every byte of the object is proven: at the fill
 	// of a recorded object, or when the proof behind the load ends well.
 	proven atomic.Bool
@@ -120,7 +122,7 @@ type deviceForm struct {
 // fillDevice gives the role p a device form, or answers why it gets none
 // (errNoDeviceForm wrapped) and leaves nothing held. budget is the device
 // parts a loan of the model may carry beside its other parts.
-func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget int) (*deviceForm, error) {
+func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget int, early bool) (*deviceForm, error) {
 	if l.opts.OpenDevice == nil || l.opts.TensorStarts == nil {
 		return nil, fmt.Errorf("%w: no device is configured", errNoDeviceForm)
 	}
@@ -189,6 +191,14 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 			return fmt.Errorf("%w: an allocation of %d bytes: %v", errNoDeviceForm, a.Length, err)
 		}
 		a.alloc = made
+		if d.promise != nil {
+			// A form lent while it is filled lends each allocation as
+			// soon as it is made.
+			if a.export, err = made.Export(); err != nil {
+				return fmt.Errorf("%w: the export: %v", errNoDeviceForm, err)
+			}
+			d.promise.madeOne()
+		}
 		return nil
 	}
 	// The fill uploads each part as it reads it and takes the part's own
@@ -198,6 +208,10 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 		return l.fillBuffers(ctx, model, streams, piece)
 	}
 	leased := time.Now()
+	if early && l.lendsEarly(p, d.binding) {
+		d.promise = newPromiseFill(len(d.allocs))
+		return l.fillEarly(ctx, model, d, l.fillLogged(model, d, began, tabled, opened, leased))
+	}
 	chunks, behind, err := fillAllocations(ctx, d, d.file, l.opts.Records)
 	filled := time.Now()
 	ms := func(a, b time.Time) int64 { return b.Sub(a).Milliseconds() }
@@ -213,6 +227,9 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 		return fail(fmt.Errorf("%w: the fill: %v", errNoDeviceForm, err))
 	}
 	for _, da := range d.allocs {
+		if da.export != 0 {
+			continue
+		}
 		if da.export, err = da.alloc.Export(); err != nil {
 			return fail(fmt.Errorf("%w: the export: %v", errNoDeviceForm, err))
 		}
@@ -238,28 +255,34 @@ func (l *Lender) proveBehind(model string, d *deviceForm, prove func(context.Con
 		d.proven.Store(true)
 		l.logf("residency: %s's weights are proven and recorded", model)
 	case errors.Is(err, modelfiles.ErrDigest):
-		l.mu.Lock()
-		h := l.holdings[model]
-		mine := h != nil && slices.ContainsFunc(h.parts, func(r *resident) bool { return r.device == d })
-		l.mu.Unlock()
-		d.disproved.Store(true)
-		// The mark comes first: a borrow that retries while this holding
-		// is given up begins no new fill from the file.
-		l.noteDamaged(d.part.Extent.Path, d.binding)
-		l.logf("residency: %s is damaged and leaves memory: %v", model, err)
-		if l.opts.Disproved != nil {
-			l.opts.Disproved(model, d.part)
-		}
-		if mine {
-			l.evict(h, "its weights are damaged")
-		}
-		l.yieldDamaged(model, d.lease)
-		// Every other holding of the same file, under any model id, goes
-		// too, and none fills from it until it is replaced.
-		l.markDamaged(d.part.Extent.Path, d.binding, "its file is damaged")
+		l.disprove(model, d, err)
 	default:
 		l.logf("residency: the proof of %s behind its load stopped: %v", model, err)
 	}
+}
+
+// disprove gives up the holding whose form d holds bytes other than its
+// digest, ends its loans as damaged and marks its file.
+func (l *Lender) disprove(model string, d *deviceForm, err error) {
+	// The mark comes before the holding is looked up: a placement that has
+	// not ended yet sees it and gives the holding up itself.
+	d.disproved.Store(true)
+	h := l.placedWith(model, d)
+	// The mark comes first: a borrow that retries while this holding
+	// is given up begins no new fill from the file.
+	l.noteDamaged(d.part.Extent.Path, d.binding)
+	l.logf("residency: %s is damaged and leaves memory: %v", model, err)
+	if l.opts.Disproved != nil {
+		l.opts.Disproved(model, d.part)
+	}
+	if h != nil {
+		l.evict(h, "its weights are damaged")
+	}
+	l.yieldDamaged(model, d.lease)
+	l.endDamaged(d)
+	// Every other holding of the same file, under any model id, goes
+	// too, and none fills from it until it is replaced.
+	l.markDamaged(d.part.Extent.Path, d.binding, "its file is damaged")
 }
 
 // copyRange writes the object's bytes from..to, read from r, to w.
@@ -320,6 +343,7 @@ func (d *deviceForm) give() {
 
 // free frees every allocation, closes the held file and ends the card lease.
 func (d *deviceForm) free() {
+	d.stopFill()
 	for _, a := range d.allocs {
 		if a.alloc != nil {
 			//unchecked: an allocation a timed-out copy may touch stays until its device closes
@@ -340,29 +364,44 @@ func (d *deviceForm) free() {
 // DUPLICATE_SAME_ACCESS and so read only (KIT-MR9, KIT-MR10); without
 // device, the mapping part alone. Every value placed is appended to values,
 // so a failed borrow revokes it.
-func (d *deviceForm) loanParts(p Process, values *[]uintptr, device bool) ([]loan.Part, error) {
+func (d *deviceForm) loanParts(p Process, values *[]uintptr, device, promise bool) ([]loan.Part, map[int]int64, error) {
 	v, err := p.Duplicate(d.file.Section(), sectionMapRead|sectionQuery)
 	if err != nil {
-		return nil, fmt.Errorf("the weights section: %w", err)
+		return nil, nil, fmt.Errorf("the weights section: %w", err)
 	}
 	*values = append(*values, v)
 	file := loan.BackingFile
 	parts := []loan.Part{{Role: d.part.Role, Digest: d.part.Digest, Length: d.part.Length, Delivery: loan.DeliveryMapping,
 		Backing: &file, Handle: int64(v), Offset: d.part.Extent.Offset, Writable: false}}
 	if !device {
-		return parts, nil
+		return parts, nil, nil
 	}
 	vk := loan.DeviceHandleVkNt
+	var ready map[int]int64
 	for _, a := range d.allocs {
+		if promise && d.promise != nil {
+			part, r, ok, err := d.promisePart(p, values, a, &vk)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
+				if ready == nil {
+					ready = map[int]int64{}
+				}
+				ready[len(parts)] = r
+				parts = append(parts, part)
+				continue
+			}
+		}
 		v, err := p.DuplicateSame(a.export)
 		if err != nil {
-			return nil, fmt.Errorf("a device part: %w", err)
+			return nil, nil, fmt.Errorf("a device part: %w", err)
 		}
 		*values = append(*values, v)
 		parts = append(parts, loan.Part{Role: d.part.Role, Digest: a.digest, Length: a.Length, Delivery: loan.DeliveryDevice,
 			Device: &vk, Handle: int64(v), Offset: a.Offset, Writable: false})
 	}
-	return parts, nil
+	return parts, ready, nil
 }
 
 // chunkRange is chunk i's bytes in the role's coordinates.
@@ -411,6 +450,9 @@ func (d *deviceForm) chunkSum(lo, hi int64) ([sha256.Size]byte, error) {
 // check reads back every chunk that holds device bytes and answers the
 // chunks whose digest differs from the fill's.
 func (d *deviceForm) check() (bad []int, err error) {
+	if err := d.waitFilled(); err != nil {
+		return nil, err
+	}
 	for i := range d.chunks {
 		lo, hi := d.chunkRange(i)
 		if !d.onDevice(lo, hi) {

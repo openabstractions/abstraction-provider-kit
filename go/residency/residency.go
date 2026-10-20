@@ -176,6 +176,9 @@ type Lender struct {
 	journalLogged atomic.Bool
 	// proved, when set (tests), hears each proof behind a load end.
 	proved func(model string, err error)
+	// earlyEnded, when set (tests), hears each fill that went on after its
+	// form was lent end.
+	earlyEnded func(model string, err error)
 
 	// devMu guards dev, the open device of Options.Card.
 	devMu sync.Mutex
@@ -213,7 +216,7 @@ type damagedFile struct{ path, binding string }
 
 // markDamaged records the file at path as damaged and gives up every
 // holding with a part in it, under whichever model id, asking its
-// borrowers to yield.
+// borrowers to yield and ending their loans as damaged.
 func (l *Lender) markDamaged(path, binding, why string) {
 	l.noteDamaged(path, binding)
 	l.mu.Lock()
@@ -224,6 +227,7 @@ func (l *Lender) markDamaged(path, binding, why string) {
 		}
 	}
 	l.mu.Unlock()
+	var models []string
 	for _, h := range also {
 		l.evict(h, why)
 		for _, r := range h.parts {
@@ -231,7 +235,9 @@ func (l *Lender) markDamaged(path, binding, why string) {
 				l.yieldDamaged(h.model, r.device.lease)
 			}
 		}
+		models = append(models, h.model)
 	}
+	l.endDamagedLoans(models...)
 }
 
 // noteDamaged records path, read with binding, as damaged, once: no fill
@@ -295,8 +301,11 @@ type holding struct {
 	// device is set when the borrow that started the fill accepts device
 	// parts (KIT-MR9).
 	device bool
-	ready  chan struct{}
-	err    error
+	// promise is set when that borrow also accepts promise parts: a
+	// recorded object's device form is then lent while it fills.
+	promise bool
+	ready   chan struct{}
+	err     error
 	// fill is the fill's context: it ends when the lender closes, or when
 	// every borrow that waited for the fill has given up waiting (waiters
 	// counts them, under the lender's mu), so no fill runs for nobody.
@@ -308,6 +317,10 @@ type holding struct {
 	leases []holdingLease
 	stop   chan struct{}
 	gone   bool
+	// placed is set, under the lender's mu, once every part is in place.
+	// A device fill that ends before it gives up its form's holding at the
+	// placement; one that ends after it finds the holding placed.
+	placed bool
 
 	// Guarded by the lender's mu: resets counts GPU resets seen and checked
 	// the count the last full re-check covered (KIT-MR11); damaged is set
@@ -345,6 +358,13 @@ type lent struct {
 	grouped       []string
 	// meta is set for a loan made through lend@2.
 	meta *lendMeta
+	// ended is a lend@2 loan's ended pipe, nil for loan@1.
+	ended *endedPipe
+	// promised are the device forms the loan lends promise parts of, and
+	// ready each promise part's ready pipe in the borrower, by its index
+	// in loan.Parts.
+	promised []*deviceForm
+	ready    map[int]int64
 }
 
 // pendingLoan is one borrow between its limit check and its ledger row.
@@ -385,6 +405,13 @@ func refuse(outcome loan.BorrowOutcome, detail string) loan.BorrowResult {
 // engine, empty for none (STO-N8): the loan joins it to the holding's lease
 // groups (KIT-MR14).
 func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string) loan.BorrowResult {
+	return l.borrow(ctx, c, model, launch, accepts, devices, resourceLease, false)
+}
+
+// borrow is Borrow; promise is set for a lend@2 caller whose accepts list
+// promise, which may be lent device parts still being filled.
+// loan@1 has no ready pipe and never lends one.
+func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string, promise bool) loan.BorrowResult {
 	switch {
 	case modelfiles.CheckDigest(model) != nil:
 		return refuse(loan.BorrowOutcomeInvalid, "model is not a storage manifest id (sha256: and 64 lower-case hex digits)")
@@ -409,6 +436,7 @@ func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, acc
 		return refuse(loan.BorrowOutcomeNoAcceptableDelivery, "this lender lends a mapping part of every role")
 	}
 	device := slices.Contains(accepts, loan.DeliveryDevice) && slices.Contains(devices, loan.DeviceHandleVkNt)
+	promise = promise && device
 	if c.Process == nil {
 		return refuse(loan.BorrowOutcomeUnavailable, "the lender cannot reach the borrowing process")
 	}
@@ -420,7 +448,7 @@ func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, acc
 	// A holding given up while this borrow waited (a lost device, a chunk
 	// that could not be repaired) is filled again once.
 	for attempt := 0; ; attempt++ {
-		h, err := l.holding(ctx, model, device)
+		h, err := l.holding(ctx, model, device, promise)
 		switch {
 		case errors.Is(err, ErrUnknownModel):
 			return refuse(loan.BorrowOutcomeUnknownModel, "no store holds this model")
@@ -436,12 +464,16 @@ func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, acc
 			return refuse(loan.BorrowOutcomeUnavailable, "the model could not be placed in memory")
 		}
 		err = l.verified(ctx, h)
+		if err == nil && !promise {
+			// A borrower that takes no promise is lent filled parts.
+			err = l.waitFills(ctx, h)
+		}
 		if err == nil {
 			if result := l.checkBorrow(ctx, c.Program, h); result != nil {
 				return *result
 			}
 			var result loan.BorrowResult
-			result, err = l.lend(c, h, launch, resourceLease, reserved, device)
+			result, err = l.lend(c, h, launch, resourceLease, reserved, device, promise)
 			if err == nil {
 				return result
 			}
@@ -584,7 +616,7 @@ func validLaunch(s string) bool {
 // arrives during the fill waits for it until ctx ends. A fill whose every
 // waiting borrower has stopped waiting stops too, and its holding is given
 // up (errGivenUp). device asks a new holding for a device form.
-func (l *Lender) holding(ctx context.Context, model string, device bool) (*holding, error) {
+func (l *Lender) holding(ctx context.Context, model string, device, promise bool) (*holding, error) {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
@@ -592,7 +624,7 @@ func (l *Lender) holding(ctx context.Context, model string, device bool) (*holdi
 	}
 	h := l.holdings[model]
 	if h == nil {
-		h = &holding{model: model, device: device, ready: make(chan struct{}), stop: make(chan struct{})}
+		h = &holding{model: model, device: device, promise: promise, ready: make(chan struct{}), stop: make(chan struct{})}
 		h.fill, h.abandon = context.WithCancel(l.ctx)
 		l.holdings[model] = h
 		go l.fillHolding(h)
@@ -654,7 +686,7 @@ func (l *Lender) fillHolding(h *holding) {
 				continue
 			}
 			l.filling.Lock()
-			d, derr := l.fillDevice(h.fill, h.model, p, maxParts-len(parts))
+			d, derr := l.fillDevice(h.fill, h.model, p, maxParts-len(parts), h.promise)
 			l.filling.Unlock()
 			if derr != nil && h.fill.Err() != nil {
 				err = fmt.Errorf("%w: its fill stopped: %v", errGivenUp, h.fill.Err())
@@ -704,24 +736,33 @@ func (l *Lender) fillHolding(h *holding) {
 	if err != nil && h.fill.Err() != nil && !errors.Is(err, errGivenUp) {
 		err = fmt.Errorf("%w: its fill stopped: %v", errGivenUp, err)
 	}
-	if err != nil {
-		l.logf("residency: %s was not placed in memory: %v", h.model, err)
-		l.mu.Lock()
+	l.mu.Lock()
+	if err == nil {
+		err = form.failed()
+	}
+	gone := h.gone
+	switch {
+	case err == nil:
+		h.placed = true
+		l.filled++
+	case !gone:
 		h.err, h.gone = err, true
 		if l.holdings[h.model] == h {
 			delete(l.holdings, h.model)
 		}
-		l.mu.Unlock()
-		close(h.stop)
-		h.free()
+	}
+	l.mu.Unlock()
+	if err != nil {
+		l.logf("residency: %s was not placed in memory: %v", h.model, err)
+		if !gone {
+			close(h.stop)
+			h.free()
+		}
 		if form != nil && devIndex >= len(h.parts) {
 			form.give()
 		}
 		return
 	}
-	l.mu.Lock()
-	l.filled++
-	l.mu.Unlock()
 	for _, lost := range []<-chan struct{}{memLost, formLost(form)} {
 		if lost != nil {
 			go func(lost <-chan struct{}) {
@@ -869,7 +910,7 @@ func (l *Lender) evict(h *holding, why string) {
 // caller's process, records the loan and joins its resource lease to the
 // holding's lease groups. device lends a device form's device parts beside
 // its mapping.
-func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserved *pendingLoan, device bool) (loan.BorrowResult, error) {
+func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserved *pendingLoan, device, promise bool) (loan.BorrowResult, error) {
 	// A file marked damaged after this holding filled lends nothing more.
 	for _, r := range h.parts {
 		if l.fileDamaged(r.Extent.Path) {
@@ -893,8 +934,9 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 		return loan.BorrowResult{}, err
 	}
 	var sections []*modelfiles.Loan
-	var forms []*deviceForm
+	var forms, promised []*deviceForm
 	var values []uintptr
+	var ready map[int]int64
 	undo := func() {
 		for _, s := range sections {
 			s.End()
@@ -922,10 +964,22 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 			}
 			forms = append(forms, r.device)
 			result.Proven = result.Proven && r.device.proven.Load()
-			parts, err := r.device.loanParts(c.Process, &values, device)
+			parts, readies, err := r.device.loanParts(c.Process, &values, device, promise)
 			if err != nil {
 				undo()
+				if failed := l.failedFill(h, r.device); failed != nil {
+					return loan.BorrowResult{}, failed
+				}
 				return loan.BorrowResult{}, fmt.Errorf("%s: %w", r.Role, err)
+			}
+			for i, v := range readies {
+				if ready == nil {
+					ready = map[int]int64{}
+				}
+				ready[len(result.Parts)+i] = v
+			}
+			if len(readies) > 0 {
+				promised = append(promised, r.device)
 			}
 			if len(parts) > 1 {
 				result.Residence = loan.ResidenceDevice
@@ -952,7 +1006,8 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	values = append(values, end)
 	lease.Lent()
 	result.Lease = int64(end)
-	row := &lent{program: c.Program, launch: launch, loan: result, sections: sections, devices: forms, lease: lease, resourceLease: resourceLease}
+	row := &lent{program: c.Program, launch: launch, loan: result, sections: sections, devices: forms, lease: lease, resourceLease: resourceLease,
+		promised: promised, ready: ready}
 	l.mu.Lock()
 	if h.gone || h.damaged || h.checked != h.resets {
 		// A reset or a damaged chunk came while the handles were placed:
@@ -993,7 +1048,9 @@ func (l *Lender) drop(row *lent) bool {
 		return false
 	}
 	delete(l.ledger, row.loan.ID)
+	ended := row.ended
 	l.mu.Unlock()
+	ended.end(endedReturned)
 	for _, s := range row.sections {
 		s.End()
 	}

@@ -39,6 +39,13 @@ type loanReceiver struct {
 
 func loanReceivers(t *testing.T) []loanReceiver {
 	t.Helper()
+	return receiversOf(t, "loan")
+}
+
+// receiversOf builds testdata/<stem>_c.c, <stem>_cpp.cpp and <stem>_go, and
+// names <stem>_py.py: one engine per generated receiver.
+func receiversOf(t *testing.T, stem string) []loanReceiver {
+	t.Helper()
 	here, err := filepath.Abs(".")
 	if err != nil {
 		t.Fatal(err)
@@ -57,21 +64,21 @@ func loanReceivers(t *testing.T) []loanReceiver {
 	}
 	if gcc, err := exec.LookPath("gcc"); err == nil {
 		out = append(out, loanReceiver{"c", []string{build("c", gcc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O1",
-			"-I", here, "-I", filepath.Join(storage, "c"), "-I", filepath.Join(rights, "c"), "-o", filepath.Join(dir, "c.exe"), filepath.Join(here, "testdata", "loan_c.c"))}})
+			"-I", here, "-I", filepath.Join(storage, "c"), "-I", filepath.Join(rights, "c"), "-o", filepath.Join(dir, "c.exe"), filepath.Join(here, "testdata", stem+"_c.c"))}})
 	} else {
 		t.Log("no gcc: the C loan receiver is not run")
 	}
 	if gxx, err := exec.LookPath("g++"); err == nil {
 		out = append(out, loanReceiver{"cpp", []string{build("cpp", gxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1",
-			"-I", here, "-I", filepath.Join(storage, "cpp"), "-I", filepath.Join(rights, "cpp"), "-o", filepath.Join(dir, "cpp.exe"), filepath.Join(here, "testdata", "loan_cpp.cpp"))}})
+			"-I", here, "-I", filepath.Join(storage, "cpp"), "-I", filepath.Join(rights, "cpp"), "-o", filepath.Join(dir, "cpp.exe"), filepath.Join(here, "testdata", stem+"_cpp.cpp"))}})
 	} else {
 		t.Log("no g++: the C++ loan receiver is not run")
 	}
 	if py := pythonExe(); py != "" {
-		out = append(out, loanReceiver{"python", []string{py, "-I", "-B", filepath.Join(here, "testdata", "loan_py.py"), here, filepath.Join(storage, "py"), filepath.Join(rights, "py")}})
+		out = append(out, loanReceiver{"python", []string{py, "-I", "-B", filepath.Join(here, "testdata", stem+"_py.py"), here, filepath.Join(storage, "py"), filepath.Join(rights, "py")}})
 	}
 	goExe := filepath.Join(dir, "go.exe")
-	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", goExe, "./testdata/loan_go")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", goExe, "./testdata/"+stem+"_go")
 	cmd.Dir = here
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build the Go loan receiver: %v\n%s", err, b)
@@ -193,7 +200,13 @@ func receiveNaming(t *testing.T, r loanReceiver, makeDoc func(rh int64) []byte, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rh := inheritable(t, windows.Handle(pr.Fd()), 0)
+	// rh is closed once the receiver has started, so it takes no cleanup:
+	// a second close would hit whatever handle reused its value.
+	var rh windows.Handle
+	cur := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(cur, windows.Handle(pr.Fd()), cur, &rh, 0, true, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		t.Fatal(err)
+	}
 	pr.Close()
 	doc := makeDoc(int64(rh))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

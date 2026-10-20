@@ -75,17 +75,28 @@ func (l *Lender) Lend(ctx context.Context, c Caller, store, object, program stri
 			}
 		}
 	}
-	r := l.Borrow(ctx, c, object, program, old, oldDevices, resourceLease)
+	r := l.borrow(ctx, c, object, program, old, oldDevices, resourceLease, slices.Contains(accepts, lend2.DeliveryPromise))
 	result := lend2.LendResult{Outcome: lendOutcome(r.Outcome), Detail: r.Detail, Refusal: r.Refusal}
 	if r.Loan != nil {
 		meta := lendMeta{store: store, program: program}
+		var ready map[int]int64
 		l.mu.Lock()
 		if row := l.ledger[r.Loan.ID]; row != nil {
 			row.meta = &meta
+			ready = row.ready
 		}
 		l.mu.Unlock()
 		v := toLending(r.Loan, meta)
+		// A promise part carries its ready pipe, which loan@1 has no field
+		// for.
+		for i, h := range ready {
+			v.Parts[i].Ready = &h
+		}
 		result.Loan = &v
+		if ended := l.lendEnded(c, r.Loan.ID); ended != 0 {
+			e := int64(ended)
+			result.Ended = &e
+		}
 	}
 	return result
 }

@@ -119,7 +119,7 @@ export type Kit = (typeof Kit)[keyof typeof Kit];
 export declare const Kit: Readonly<{ Llamacpp: "llamacpp"; Sdcpp: "sdcpp"; Whispercpp: "whispercpp"; Kokoro: "kokoro"; Torch: "torch" }>;
 
 export type LoanKind = (typeof LoanKind)[keyof typeof LoanKind];
-export declare const LoanKind: Readonly<{ Mapping: "mapping"; Bytes: "bytes"; DeviceVkNt: "device:vk_nt"; DeviceVkFd: "device:vk_fd"; DeviceHipIpc: "device:hip_ipc"; DeviceCudaVmm: "device:cuda_vmm"; DeviceD3d12Heap: "device:d3d12_heap"; DeviceDmabuf: "device:dmabuf"; DeviceMetalShared: "device:metal_shared"; Path: "path" }>;
+export declare const LoanKind: Readonly<{ Mapping: "mapping"; Bytes: "bytes"; DeviceVkNt: "device:vk_nt"; DeviceVkFd: "device:vk_fd"; DeviceHipIpc: "device:hip_ipc"; DeviceCudaVmm: "device:cuda_vmm"; DeviceD3d12Heap: "device:d3d12_heap"; DeviceDmabuf: "device:dmabuf"; DeviceMetalShared: "device:metal_shared"; Path: "path"; Promise: "promise" }>;
 
 // One archive a build installs from, by basename, size and SHA-256. url and
 // source_commit name where the publisher publishes it and the reviewed source
