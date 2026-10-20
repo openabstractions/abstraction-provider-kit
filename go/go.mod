@@ -9,7 +9,6 @@ require (
 	github.com/openabstractions/abstraction-inference/go v0.9.0
 	github.com/openabstractions/abstraction-model/go v0.9.0
 	github.com/openabstractions/abstraction-resource/go v0.9.0
-	github.com/openabstractions/abstraction-resource/go/platform v0.9.0
 	github.com/openabstractions/abstraction-rights/go v0.9.0
 	github.com/openabstractions/abstraction-storage/go v0.9.0
 	golang.org/x/sys v0.47.0
@@ -17,7 +16,11 @@ require (
 
 require (
 	github.com/openabstractions/abstraction-asks/go v0.9.0 // indirect
+	github.com/openabstractions/abstraction-credentials/go v0.9.0 // indirect
+	github.com/openabstractions/abstraction-download/go v0.9.0 // indirect
 	github.com/openabstractions/abstraction-logging/go v0.9.0 // indirect
+	github.com/openabstractions/abstraction-resource/go/platform v0.9.0 // indirect
+	github.com/openabstractions/abstraction-rights/go/abstraction/rights/refusal v0.9.0 // indirect
 )
 
 require (
