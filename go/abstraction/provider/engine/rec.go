@@ -158,6 +158,26 @@ func esc(out []byte, s string) []byte {
 	return append(out, '"')
 }
 
+func strmap(out []byte, m map[string]string, depth int) []byte {
+	keys := sortedKeys(m)
+	if len(keys) == 0 {
+		return append(out, '{', '}')
+	}
+	out = append(out, '{', '\n')
+	for i, k := range keys {
+		out = pad(out, depth+1)
+		out = esc(out, k)
+		out = append(out, ':', ' ')
+		out = esc(out, m[k])
+		if i+1 < len(keys) {
+			out = append(out, ',')
+		}
+		out = append(out, '\n')
+	}
+	out = pad(out, depth)
+	return append(out, '}')
+}
+
 func encList[T any](out []byte, v []T, depth int, enc func([]byte, *T, int) []byte) []byte {
 	if len(v) == 0 {
 		return append(out, '[', ']')
@@ -874,23 +894,44 @@ type EngineResources struct {
 	MemoryLimit *int64
 }
 
+// Limits the engine's files place on where it is installed.
+// install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+// folder the engine's program runs from; Setup refuses a longer install folder
+// and names the limit.
+type EngineLimits struct {
+	InstallFolderMaxUtf16 int32
+}
+
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
 // services the engine serves by wire name, as its registration lists them.
 // binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
-// leases, and profile holds the kit binding's options.
+// leases, and profile holds the kit binding's options. supported_extensions are
+// the request extension keys the engine examines for the profiles of the
+// contracts it serves, which its registration declares for each of those
+// profiles. limits are what its files require of its install folder. folders
+// names folders relative to the package root, such as site-packages, whose root
+// the installer records for the installed package. engine_ids are the
+// EngineFact.id values the package provides; the installer resolves a model
+// offer's engine to the one package that lists it. A reader older than any of
+// these fields refuses a manifest that sets it, so only packages that need them
+// set them.
 type EngineManifest struct {
-	Name      string
-	Version   string
-	Publisher string
-	Serves    []string
-	Binding   EngineBinding
-	Builds    []EngineBuild
-	Arguments []ArgumentGroup
-	Parts     []PartShape
-	Resources *EngineResources
-	Profile   map[string]Raw
+	Name                string
+	Version             string
+	Publisher           string
+	Serves              []string
+	Binding             EngineBinding
+	Builds              []EngineBuild
+	Arguments           []ArgumentGroup
+	Parts               []PartShape
+	Resources           *EngineResources
+	Profile             map[string]Raw
+	SupportedExtensions []string
+	Limits              *EngineLimits
+	Folders             map[string]string
+	EngineIDs           []string
 }
 
 func encEngineBinding(out []byte, v *EngineBinding, depth int) []byte {
@@ -1433,6 +1474,27 @@ func encEngineResources(out []byte, v *EngineResources, depth int) []byte {
 	return append(out, '}')
 }
 
+func encEngineLimits(out []byte, v *EngineLimits, depth int) []byte {
+	if v.InstallFolderMaxUtf16 != 0 && (v.InstallFolderMaxUtf16 < 1 || v.InstallFolderMaxUtf16 > 32767) {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	out = append(out, '{')
+	first := true
+	if v.InstallFolderMaxUtf16 != 0 {
+		first = false
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "install_folder_max_utf16")
+		out = append(out, ':', ' ')
+		out = num(out, int64(v.InstallFolderMaxUtf16))
+	}
+	if !first {
+		out = append(out, '\n')
+		out = pad(out, depth)
+	}
+	return append(out, '}')
+}
+
 func encEngineManifest(out []byte, v *EngineManifest, depth int) []byte {
 	if n := len(v.Name); n < 1 || n > 128 {
 		panic(&Refusal{Word: "bad_value", Offset: 0})
@@ -1493,6 +1555,63 @@ func encEngineManifest(out []byte, v *EngineManifest, depth int) []byte {
 	for oaElement := range v.Profile {
 		for i := 0; i < len(oaElement); i++ {
 			if c := oaElement[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+				panic(&Refusal{Word: "bad_value", Offset: 0})
+			}
+		}
+	}
+	if n := len(v.SupportedExtensions); n > 64 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.SupportedExtensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for _, oaElement := range v.SupportedExtensions {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				panic(&Refusal{Word: "bad_value", Offset: 0})
+			}
+		}
+	}
+	if n := len(v.Folders); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for oaElement := range v.Folders {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for oaElement := range v.Folders {
+		for i := 0; i < len(oaElement); i++ {
+			if c := oaElement[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+				panic(&Refusal{Word: "bad_value", Offset: 0})
+			}
+		}
+	}
+	for _, oaElement := range v.Folders {
+		if n := len(oaElement); n < 1 || n > 128 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for _, oaElement := range v.Folders {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				panic(&Refusal{Word: "bad_value", Offset: 0})
+			}
+		}
+	}
+	if n := len(v.EngineIDs); n > 16 {
+		panic(&Refusal{Word: "bad_value", Offset: 0})
+	}
+	for _, oaElement := range v.EngineIDs {
+		if n := len(oaElement); n < 1 || n > 64 {
+			panic(&Refusal{Word: "bad_value", Offset: 0})
+		}
+	}
+	for _, oaElement := range v.EngineIDs {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
 				panic(&Refusal{Word: "bad_value", Offset: 0})
 			}
 		}
@@ -1562,6 +1681,38 @@ func encEngineManifest(out []byte, v *EngineManifest, depth int) []byte {
 		out = esc(out, "profile")
 		out = append(out, ':', ' ')
 		out = rawmap(out, v.Profile, depth+1)
+	}
+	if len(v.SupportedExtensions) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "supported_extensions")
+		out = append(out, ':', ' ')
+		out = strs(out, v.SupportedExtensions, depth+1)
+	}
+	if v.Limits != nil {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "limits")
+		out = append(out, ':', ' ')
+		out = encEngineLimits(out, v.Limits, depth+1)
+	}
+	if len(v.Folders) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "folders")
+		out = append(out, ':', ' ')
+		out = strmap(out, v.Folders, depth+1)
+	}
+	if len(v.EngineIDs) != 0 {
+		out = append(out, ',')
+		out = append(out, '\n')
+		out = pad(out, depth+1)
+		out = esc(out, "engine_ids")
+		out = append(out, ':', ' ')
+		out = strs(out, v.EngineIDs, depth+1)
 	}
 	out = append(out, '\n')
 	out = pad(out, depth)
@@ -2062,6 +2213,55 @@ func (r *reader) skipContainer() error {
 	r.pos++
 	r.depth--
 	return nil
+}
+
+func (r *reader) strMap() (map[string]string, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	out := map[string]string{}
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			k, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			if _, again := out[k]; again {
+				return nil, r.refuse("duplicate_key")
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			v, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			out[k] = v
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	return out, nil
 }
 
 func decodeList[T any](r *reader, elem func(*reader) (*T, error)) ([]T, error) {
@@ -3112,6 +3312,65 @@ func (r *reader) decodeEngineResources() (*EngineResources, error) {
 	return v, nil
 }
 
+func (r *reader) decodeEngineLimits() (*EngineLimits, error) {
+	if r.at() != '{' {
+		return nil, r.refuse("wrong_type")
+	}
+	if err := r.enter(); err != nil {
+		return nil, err
+	}
+	r.pos++
+	v := &EngineLimits{}
+	var seen uint32
+	r.ws()
+	if r.at() != '}' {
+		for {
+			r.ws()
+			if r.at() != '"' {
+				return nil, r.refuse("malformed")
+			}
+			key, err := r.str()
+			if err != nil {
+				return nil, err
+			}
+			r.ws()
+			if r.at() != ':' {
+				return nil, r.refuse("malformed")
+			}
+			r.pos++
+			r.ws()
+			switch key {
+			case "install_folder_max_utf16":
+				if seen&1 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1
+				x, err := r.integer(-2147483648, 2147483647)
+				if err != nil {
+					return nil, err
+				}
+				v.InstallFolderMaxUtf16 = int32(x)
+			default:
+				return nil, r.refuse("unknown_field")
+			}
+			r.ws()
+			if r.at() != ',' {
+				break
+			}
+			r.pos++
+		}
+	}
+	if r.at() != '}' {
+		return nil, r.refuse("malformed")
+	}
+	r.pos++
+	r.depth--
+	if v.InstallFolderMaxUtf16 != 0 && (v.InstallFolderMaxUtf16 < 1 || v.InstallFolderMaxUtf16 > 32767) {
+		return nil, r.refuse("bad_value")
+	}
+	return v, nil
+}
+
 func (r *reader) decodeEngineManifest() (*EngineManifest, error) {
 	if r.at() != '{' {
 		return nil, r.refuse("wrong_type")
@@ -3240,6 +3499,46 @@ func (r *reader) decodeEngineManifest() (*EngineManifest, error) {
 					return nil, err
 				}
 				v.Profile = x
+			case "supported_extensions":
+				if seen&1024 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 1024
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.SupportedExtensions = x
+			case "limits":
+				if seen&2048 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 2048
+				x, err := r.decodeEngineLimits()
+				if err != nil {
+					return nil, err
+				}
+				v.Limits = x
+			case "folders":
+				if seen&4096 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 4096
+				x, err := r.strMap()
+				if err != nil {
+					return nil, err
+				}
+				v.Folders = x
+			case "engine_ids":
+				if seen&8192 != 0 {
+					return nil, r.refuse("duplicate_field")
+				}
+				seen |= 8192
+				x, err := r.strList()
+				if err != nil {
+					return nil, err
+				}
+				v.EngineIDs = x
 			default:
 				return nil, r.refuse("unknown_field")
 			}
@@ -3317,6 +3616,63 @@ func (r *reader) decodeEngineManifest() (*EngineManifest, error) {
 	for oaElement := range v.Profile {
 		for i := 0; i < len(oaElement); i++ {
 			if c := oaElement[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+				return nil, r.refuse("bad_value")
+			}
+		}
+	}
+	if n := len(v.SupportedExtensions); n > 64 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.SupportedExtensions {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for _, oaElement := range v.SupportedExtensions {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				return nil, r.refuse("bad_value")
+			}
+		}
+	}
+	if n := len(v.Folders); n > 16 {
+		return nil, r.refuse("bad_value")
+	}
+	for oaElement := range v.Folders {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for oaElement := range v.Folders {
+		for i := 0; i < len(oaElement); i++ {
+			if c := oaElement[i]; !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == ':' || c == '_' || c == '.' || c == '-') {
+				return nil, r.refuse("bad_value")
+			}
+		}
+	}
+	for _, oaElement := range v.Folders {
+		if n := len(oaElement); n < 1 || n > 128 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for _, oaElement := range v.Folders {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
+				return nil, r.refuse("bad_value")
+			}
+		}
+	}
+	if n := len(v.EngineIDs); n > 16 {
+		return nil, r.refuse("bad_value")
+	}
+	for _, oaElement := range v.EngineIDs {
+		if n := len(oaElement); n < 1 || n > 64 {
+			return nil, r.refuse("bad_value")
+		}
+	}
+	for _, oaElement := range v.EngineIDs {
+		for _, c := range oaElement {
+			if c < 0x20 || c >= 0x7f && c <= 0x9f {
 				return nil, r.refuse("bad_value")
 			}
 		}
@@ -3408,6 +3764,13 @@ func ToJSON(v any) (out []byte, err error) {
 			return nil, &Refusal{Word: "wrong_type"}
 		}
 		return encEngineResources(nil, v, 0), nil
+	case EngineLimits:
+		return encEngineLimits(nil, &v, 0), nil
+	case *EngineLimits:
+		if v == nil {
+			return nil, &Refusal{Word: "wrong_type"}
+		}
+		return encEngineLimits(nil, v, 0), nil
 	case EngineManifest:
 		return encEngineManifest(nil, &v, 0), nil
 	case *EngineManifest:
@@ -3528,6 +3891,20 @@ func FromJSON(data []byte, v any) error {
 			return &Refusal{Word: "wrong_type"}
 		}
 		x, err := r.decodeEngineResources()
+		if err != nil {
+			return err
+		}
+		r.ws()
+		if r.pos < len(r.buf) {
+			return r.refuse("trailing_bytes")
+		}
+		*p = *x
+		return nil
+	case *EngineLimits:
+		if p == nil {
+			return &Refusal{Word: "wrong_type"}
+		}
+		x, err := r.decodeEngineLimits()
 		if err != nil {
 			return err
 		}

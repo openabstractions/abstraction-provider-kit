@@ -81,6 +81,22 @@ function esc(out, s) {
   out.byte(0x22);
 }
 
+function strmap(out, m, depth) {
+  const keys = Object.keys(m).sort(byteLess);
+  if (keys.length === 0) { out.ascii("{}"); return; }
+  out.ascii("{\n");
+  for (let i = 0; i < keys.length; i++) {
+    pad(out, depth + 1);
+    esc(out, keys[i]);
+    out.ascii(": ");
+    esc(out, m[keys[i]]);
+    if (i + 1 < keys.length) out.byte(0x2c);
+    out.byte(0x0a);
+  }
+  pad(out, depth);
+  out.byte(0x7d);
+}
+
 function writeList(out, v, depth, enc) {
   if (v.length === 0) { out.ascii("[]"); return; }
   out.ascii("[\n");
@@ -531,6 +547,22 @@ function writeEngineResources(out, v, depth) {
   out.byte(0x7d);
 }
 
+function writeEngineLimits(out, v, depth) {
+  if (v.installFolderMaxUtf16 !== 0 && (v.installFolderMaxUtf16 < 1 || v.installFolderMaxUtf16 > 32767)) throw new Refusal("bad_value",0);
+  out.byte(0x7b);
+  let first = true;
+  if (v.installFolderMaxUtf16 !== 0) {
+    first = false;
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "install_folder_max_utf16");
+    out.ascii(": ");
+    num(out, v.installFolderMaxUtf16);
+  }
+  if (!first) { out.byte(0x0a); pad(out, depth); }
+  out.byte(0x7d);
+}
+
 function writeEngineManifest(out, v, depth) {
   { const n = ENC.encode(v.name).length; if (n < 1 || n > 128) throw new Refusal("bad_value",0); }
   if (!/^[A-Za-z0-9_.-]*$/.test(v.name)) throw new Refusal("bad_value",0);
@@ -554,6 +586,33 @@ function writeEngineManifest(out, v, depth) {
   } } }
   if (v.profile && typeof v.profile === "object" && !Array.isArray(v.profile)) { for (const oaElement of Object.keys(v.profile)) { if (typeof oaElement === "string") {
   if (!/^[A-Za-z0-9_.-]*$/.test(oaElement)) throw new Refusal("bad_value",0);
+  } } }
+  { const n = v.supportedExtensions.length; if (n > 64) throw new Refusal("bad_value",0); }
+  if (Array.isArray(v.supportedExtensions)) { for (const oaElement of v.supportedExtensions) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw new Refusal("bad_value",0); }
+  } } }
+  if (Array.isArray(v.supportedExtensions)) { for (const oaElement of v.supportedExtensions) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw new Refusal("bad_value",0);
+  } } }
+  { const n = Object.keys(v.folders).length; if (n > 16) throw new Refusal("bad_value",0); }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.keys(v.folders)) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw new Refusal("bad_value",0); }
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.keys(v.folders)) { if (typeof oaElement === "string") {
+  if (/[^a-z0-9_.:-]/.test(oaElement)) throw new Refusal("bad_value",0);
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.values(v.folders)) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw new Refusal("bad_value",0); }
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.values(v.folders)) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw new Refusal("bad_value",0);
+  } } }
+  { const n = v.engineIds.length; if (n > 16) throw new Refusal("bad_value",0); }
+  if (Array.isArray(v.engineIds)) { for (const oaElement of v.engineIds) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 64) throw new Refusal("bad_value",0); }
+  } } }
+  if (Array.isArray(v.engineIds)) { for (const oaElement of v.engineIds) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw new Refusal("bad_value",0);
   } } }
   out.byte(0x7b);
   out.byte(0x0a);
@@ -620,6 +679,38 @@ function writeEngineManifest(out, v, depth) {
     esc(out, "profile");
     out.ascii(": ");
     rawmap(out, v.profile, depth + 1);
+  }
+  if (v.supportedExtensions.length !== 0) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "supported_extensions");
+    out.ascii(": ");
+    strs(out, v.supportedExtensions, depth + 1);
+  }
+  if (v.limits !== undefined && v.limits !== null) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "limits");
+    out.ascii(": ");
+    writeEngineLimits(out, v.limits, depth + 1);
+  }
+  if (Object.keys(v.folders).length !== 0) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "folders");
+    out.ascii(": ");
+    strmap(out, v.folders, depth + 1);
+  }
+  if (v.engineIds.length !== 0) {
+    out.byte(0x2c);
+    out.byte(0x0a);
+    pad(out, depth + 1);
+    esc(out, "engine_ids");
+    out.ascii(": ");
+    strs(out, v.engineIds, depth + 1);
   }
   out.byte(0x0a);
   pad(out, depth);
@@ -909,6 +1000,34 @@ class Reader {
   }
 }
 
+function strMap(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const out = Object.create(null);
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const k = r.string();
+      if (k in out) throw r.refuse("duplicate_key");
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      out[k] = r.string();
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  return out;
+}
+
 function readList(r, elem) {
   if (r.at() !== 0x5b) throw r.refuse("wrong_type");
   r.enter();
@@ -994,14 +1113,31 @@ export function newEngineResources() {
   return { device: "", base: undefined, costs: {}, peak: undefined, memoryLimit: undefined };
 }
 
+// Limits the engine's files place on where it is installed.
+// install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+// folder the engine's program runs from; Setup refuses a longer install folder
+// and names the limit.
+export function newEngineLimits() {
+  return { installFolderMaxUtf16: 0 };
+}
+
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
 // services the engine serves by wire name, as its registration lists them.
 // binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
-// leases, and profile holds the kit binding's options.
+// leases, and profile holds the kit binding's options. supported_extensions are
+// the request extension keys the engine examines for the profiles of the
+// contracts it serves, which its registration declares for each of those
+// profiles. limits are what its files require of its install folder. folders
+// names folders relative to the package root, such as site-packages, whose root
+// the installer records for the installed package. engine_ids are the
+// EngineFact.id values the package provides; the installer resolves a model
+// offer's engine to the one package that lists it. A reader older than any of
+// these fields refuses a manifest that sets it, so only packages that need them
+// set them.
 export function newEngineManifest() {
-  return { name: "", version: "", publisher: "", serves: [], binding: newEngineBinding(), builds: [], arguments: [], parts: [], resources: null, profile: {} };
+  return { name: "", version: "", publisher: "", serves: [], binding: newEngineBinding(), builds: [], arguments: [], parts: [], resources: null, profile: {}, supportedExtensions: [], limits: null, folders: {}, engineIds: [] };
 }
 
 function readEngineBinding(r) {
@@ -1485,6 +1621,41 @@ function readEngineResources(r) {
   return v;
 }
 
+function readEngineLimits(r) {
+  if (r.at() !== 0x7b) throw r.refuse("wrong_type");
+  r.enter();
+  r.pos++;
+  const v = newEngineLimits();
+  let seen = 0;
+  r.ws();
+  if (r.at() !== 0x7d) {
+    for (;;) {
+      r.ws();
+      if (r.at() !== 0x22) throw r.refuse("malformed");
+      const key = r.string();
+      r.ws();
+      if (r.at() !== 0x3a) throw r.refuse("malformed");
+      r.pos++;
+      r.ws();
+      if (key === "install_folder_max_utf16") {
+        if (seen & 1) throw r.refuse("duplicate_field");
+        seen |= 1;
+        v.installFolderMaxUtf16 = Number(r.integer(-2147483648n, 2147483647n));
+      } else {
+        throw r.refuse("unknown_field");
+      }
+      r.ws();
+      if (r.at() !== 0x2c) break;
+      r.pos++;
+    }
+  }
+  if (r.at() !== 0x7d) throw r.refuse("malformed");
+  r.pos++;
+  r.depth--;
+  if (v.installFolderMaxUtf16 !== 0 && (v.installFolderMaxUtf16 < 1 || v.installFolderMaxUtf16 > 32767)) throw r.refuse("bad_value");
+  return v;
+}
+
 function readEngineManifest(r) {
   if (r.at() !== 0x7b) throw r.refuse("wrong_type");
   r.enter();
@@ -1541,6 +1712,22 @@ function readEngineManifest(r) {
         if (seen & 512) throw r.refuse("duplicate_field");
         seen |= 512;
         v.profile = r.rawMap();
+      } else if (key === "supported_extensions") {
+        if (seen & 1024) throw r.refuse("duplicate_field");
+        seen |= 1024;
+        v.supportedExtensions = r.strList();
+      } else if (key === "limits") {
+        if (seen & 2048) throw r.refuse("duplicate_field");
+        seen |= 2048;
+        v.limits = readEngineLimits(r);
+      } else if (key === "folders") {
+        if (seen & 4096) throw r.refuse("duplicate_field");
+        seen |= 4096;
+        v.folders = strMap(r);
+      } else if (key === "engine_ids") {
+        if (seen & 8192) throw r.refuse("duplicate_field");
+        seen |= 8192;
+        v.engineIds = r.strList();
       } else {
         throw r.refuse("unknown_field");
       }
@@ -1576,6 +1763,33 @@ function readEngineManifest(r) {
   if (v.profile && typeof v.profile === "object" && !Array.isArray(v.profile)) { for (const oaElement of Object.keys(v.profile)) { if (typeof oaElement === "string") {
   if (!/^[A-Za-z0-9_.-]*$/.test(oaElement)) throw r.refuse("bad_value");
   } } }
+  { const n = v.supportedExtensions.length; if (n > 64) throw r.refuse("bad_value"); }
+  if (Array.isArray(v.supportedExtensions)) { for (const oaElement of v.supportedExtensions) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw r.refuse("bad_value"); }
+  } } }
+  if (Array.isArray(v.supportedExtensions)) { for (const oaElement of v.supportedExtensions) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw r.refuse("bad_value");
+  } } }
+  { const n = Object.keys(v.folders).length; if (n > 16) throw r.refuse("bad_value"); }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.keys(v.folders)) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw r.refuse("bad_value"); }
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.keys(v.folders)) { if (typeof oaElement === "string") {
+  if (/[^a-z0-9_.:-]/.test(oaElement)) throw r.refuse("bad_value");
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.values(v.folders)) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 128) throw r.refuse("bad_value"); }
+  } } }
+  if (v.folders && typeof v.folders === "object" && !Array.isArray(v.folders)) { for (const oaElement of Object.values(v.folders)) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw r.refuse("bad_value");
+  } } }
+  { const n = v.engineIds.length; if (n > 16) throw r.refuse("bad_value"); }
+  if (Array.isArray(v.engineIds)) { for (const oaElement of v.engineIds) { if (typeof oaElement === "string") {
+  { const n = ENC.encode(oaElement).length; if (n < 1 || n > 64) throw r.refuse("bad_value"); }
+  } } }
+  if (Array.isArray(v.engineIds)) { for (const oaElement of v.engineIds) { if (typeof oaElement === "string") {
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(oaElement)) throw r.refuse("bad_value");
+  } } }
   return v;
 }
 
@@ -1597,6 +1811,7 @@ const JSON_RECORDS = Object.freeze({
   ArgumentGroup: [writeArgumentGroup, readArgumentGroup],
   PartShape: [writePartShape, readPartShape],
   EngineResources: [writeEngineResources, readEngineResources],
+  EngineLimits: [writeEngineLimits, readEngineLimits],
   EngineManifest: [writeEngineManifest, readEngineManifest],
 });
 

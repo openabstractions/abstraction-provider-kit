@@ -31,7 +31,11 @@ typedef string ProfileKey(length="1..64",pattern="ascii_name")
 // A resource cost unit word of RES-L9.
 typedef string CostUnit(length="1..64",pattern="ascii_name")
 // One command-line word.
+typedef string ExtensionKey(length="1..128",pattern="no_control")
+
 typedef string ArgumentWord(length="1..1024",pattern="no_control")
+// An EngineFact.id an engine package provides.
+typedef string EngineID(length="1..64",pattern="no_control")
 
 // EngineBindingKind is how the engine is reached: oa-ipc
 // serves the registered services over OA's frame protocol on the inherited
@@ -116,6 +120,10 @@ struct EngineResources {
  5: optional i64 memory_limit(range="0..9223372036854775807",omit="absent")
 }(unknown_fields="refuse",doc="What a launch leases (RES-L9): the device, the base bytes, and per-unit costs keyed by unit (weight_byte, context_token, slot, megapixel, frame, audio_second, batch_token). peak is a measured peak commit in bytes and memory_limit the per-process limit a launch needs.")
 
+struct EngineLimits {
+ 1: optional i32 install_folder_max_utf16(omit="zero",range="1..32767")
+}(unknown_fields="refuse",doc="Limits the engine's files place on where it is installed. install_folder_max_utf16 is the longest path, in UTF-16 code units, of the folder the engine's program runs from; Setup refuses a longer install folder and names the limit.")
+
 struct EngineManifest {
  1: required string name(length="1..128",pattern="ascii_name")
  2: required string version(length="1..64",pattern="ascii_name")
@@ -127,4 +135,8 @@ struct EngineManifest {
  8: required list<PartShape> parts(length="..32")
  9: optional EngineResources resources(omit="absent")
  10: optional map<ProfileKey,json> profile(length="..64",omit="zero")
-}(document="true",unknown_fields="refuse",doc="One engine package's manifest, the package's oa-engine.json (provider kit KIT-PK1). name, version and publisher identify the package. serves names the services the engine serves by wire name, as its registration lists them. binding says how it is reached, builds pins its files per platform and backend, arguments and parts shape its launch, resources what the launch leases, and profile holds the kit binding's options.")
+ 11: optional list<ExtensionKey> supported_extensions(omit="zero",length="..64")
+ 12: optional EngineLimits limits(omit="absent")
+ 13: optional map<Token,FileName> folders(omit="zero",length="..16")
+ 14: optional list<EngineID> engine_ids(omit="zero",length="..16")
+}(document="true",unknown_fields="refuse",doc="One engine package's manifest, the package's oa-engine.json (provider kit KIT-PK1). name, version and publisher identify the package. serves names the services the engine serves by wire name, as its registration lists them. binding says how it is reached, builds pins its files per platform and backend, arguments and parts shape its launch, resources what the launch leases, and profile holds the kit binding's options. supported_extensions are the request extension keys the engine examines for the profiles of the contracts it serves, which its registration declares for each of those profiles. limits are what its files require of its install folder. folders names folders relative to the package root, such as site-packages, whose root the installer records for the installed package. engine_ids are the EngineFact.id values the package provides; the installer resolves a model offer's engine to the one package that lists it. A reader older than any of these fields refuses a manifest that sets it, so only packages that need them set them.")

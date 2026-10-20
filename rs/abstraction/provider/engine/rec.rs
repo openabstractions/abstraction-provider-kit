@@ -113,6 +113,26 @@ fn esc(out: &mut ::std::vec::Vec<u8>, s: &str) {
     out.push(b'"');
 }
 
+fn strmap(out: &mut ::std::vec::Vec<u8>, m: &::std::collections::BTreeMap<::std::string::String, ::std::string::String>, depth: i32) {
+    if m.is_empty() {
+        out.extend_from_slice(b"{}");
+        return;
+    }
+    out.extend_from_slice(b"{\n");
+    for (i, (k, v)) in m.iter().enumerate() {
+        pad(out, depth + 1);
+        esc(out, k);
+        out.extend_from_slice(b": ");
+        esc(out, v);
+        if i + 1 < m.len() {
+            out.push(b',');
+        }
+        out.push(b'\n');
+    }
+    pad(out, depth);
+    out.push(b'}');
+}
+
 fn enc_list<T>(out: &mut ::std::vec::Vec<u8>, v: &[T], depth: i32, enc: fn(&mut ::std::vec::Vec<u8>, &T, i32)) {
     if v.is_empty() {
         out.extend_from_slice(b"[]");
@@ -525,12 +545,30 @@ pub struct EngineResources {
     pub memory_limit: ::std::option::Option<i64>,
 }
 
+/// Limits the engine's files place on where it is installed.
+/// install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+/// folder the engine's program runs from; Setup refuses a longer install folder
+/// and names the limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EngineLimits {
+    pub install_folder_max_utf16: i32,
+}
+
 /// One engine package's manifest, the package's oa-engine.json (provider kit
 /// KIT-PK1). name, version and publisher identify the package. serves names the
 /// services the engine serves by wire name, as its registration lists them.
 /// binding says how it is reached, builds pins its files per platform and
 /// backend, arguments and parts shape its launch, resources what the launch
-/// leases, and profile holds the kit binding's options.
+/// leases, and profile holds the kit binding's options. supported_extensions
+/// are the request extension keys the engine examines for the profiles of the
+/// contracts it serves, which its registration declares for each of those
+/// profiles. limits are what its files require of its install folder. folders
+/// names folders relative to the package root, such as site-packages, whose
+/// root the installer records for the installed package. engine_ids are the
+/// EngineFact.id values the package provides; the installer resolves a model
+/// offer's engine to the one package that lists it. A reader older than any of
+/// these fields refuses a manifest that sets it, so only packages that need
+/// them set them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineManifest {
     pub name: ::std::string::String,
@@ -543,6 +581,10 @@ pub struct EngineManifest {
     pub parts: ::std::vec::Vec<PartShape>,
     pub resources: ::std::option::Option<EngineResources>,
     pub profile: ::std::collections::BTreeMap<::std::string::String, Raw>,
+    pub supported_extensions: ::std::vec::Vec<::std::string::String>,
+    pub limits: ::std::option::Option<EngineLimits>,
+    pub folders: ::std::collections::BTreeMap<::std::string::String, ::std::string::String>,
+    pub engine_ids: ::std::vec::Vec<::std::string::String>,
 }
 
 fn enc_engine_binding(out: &mut ::std::vec::Vec<u8>, v: &EngineBinding, depth: i32) {
@@ -944,6 +986,25 @@ fn enc_engine_resources(out: &mut ::std::vec::Vec<u8>, v: &EngineResources, dept
     out.push(b'}');
 }
 
+fn enc_engine_limits(out: &mut ::std::vec::Vec<u8>, v: &EngineLimits, depth: i32) {
+    if v.install_folder_max_utf16 != 0 && !(1..=32767).contains(&v.install_folder_max_utf16) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    out.push(b'{');
+    let mut first = true;
+    if v.install_folder_max_utf16 != 0 {
+        first = false;
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "install_folder_max_utf16");
+        out.extend_from_slice(b": ");
+        num(out, i64::from(v.install_folder_max_utf16));
+    }
+    if !first {
+        out.push(b'\n');
+        pad(out, depth);
+    }
+    out.push(b'}');
+}
+
 fn enc_engine_manifest(out: &mut ::std::vec::Vec<u8>, v: &EngineManifest, depth: i32) {
     let n = v.name.len();
     if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
@@ -977,6 +1038,40 @@ fn enc_engine_manifest(out: &mut ::std::vec::Vec<u8>, v: &EngineManifest, depth:
     }
     for oa_element in v.profile.keys() {
     if !oa_element.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.supported_extensions.len();
+    if n > 64 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.supported_extensions.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.supported_extensions.iter() {
+    if oa_element.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.folders.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.folders.keys() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.folders.keys() {
+    if !oa_element.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.folders.values() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.folders.values() {
+    if oa_element.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    let n = v.engine_ids.len();
+    if n > 16 { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    for oa_element in v.engine_ids.iter() {
+    let n = oa_element.len();
+    if !(1..=64).contains(&n) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
+    }
+    for oa_element in v.engine_ids.iter() {
+    if oa_element.chars().any(char::is_control) { std::panic::panic_any(Refusal{word:"bad_value",offset:0}); }
     }
     out.push(b'{');
     out.push(b'\n');
@@ -1043,6 +1138,38 @@ fn enc_engine_manifest(out: &mut ::std::vec::Vec<u8>, v: &EngineManifest, depth:
         esc(out, "profile");
         out.extend_from_slice(b": ");
         rawmap(out, &v.profile, depth + 1);
+    }
+    if !v.supported_extensions.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "supported_extensions");
+        out.extend_from_slice(b": ");
+        strs(out, &v.supported_extensions, depth + 1);
+    }
+    if let Some(value) = &v.limits {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "limits");
+        out.extend_from_slice(b": ");
+        enc_engine_limits(out, value, depth + 1);
+    }
+    if !v.folders.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "folders");
+        out.extend_from_slice(b": ");
+        strmap(out, &v.folders, depth + 1);
+    }
+    if !v.engine_ids.is_empty() {
+        out.push(b',');
+        out.push(b'\n');
+        pad(out, depth + 1);
+        esc(out, "engine_ids");
+        out.extend_from_slice(b": ");
+        strs(out, &v.engine_ids, depth + 1);
     }
     out.push(b'\n');
     pad(out, depth);
@@ -1456,6 +1583,47 @@ impl<'a> Reader<'a> {
         self.depth -= 1;
         Ok(())
     }
+}
+
+fn str_map(r: &mut Reader) -> ::std::result::Result<::std::collections::BTreeMap<::std::string::String, ::std::string::String>, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut out = ::std::collections::BTreeMap::new();
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let k = r.string()?;
+            if out.contains_key(&k) {
+                return r.refuse("duplicate_key");
+            }
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            let v = r.string()?;
+            out.insert(k, v);
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    Ok(out)
 }
 
 fn decode_list<T>(
@@ -2301,6 +2469,58 @@ fn decode_engine_resources(r: &mut Reader) -> ::std::result::Result<EngineResour
     })
 }
 
+fn decode_engine_limits(r: &mut Reader) -> ::std::result::Result<EngineLimits, Refusal> {
+    if r.at() != b'{' {
+        return r.refuse("wrong_type");
+    }
+    r.enter()?;
+    r.pos += 1;
+    let mut field_install_folder_max_utf16: i32 = ::std::default::Default::default();
+    let mut seen: u32 = 0;
+    r.skip_ws();
+    if r.at() != b'}' {
+        loop {
+            r.skip_ws();
+            if r.at() != b'"' {
+                return r.refuse("malformed");
+            }
+            let key = r.string()?;
+            r.skip_ws();
+            if r.at() != b':' {
+                return r.refuse("malformed");
+            }
+            r.pos += 1;
+            r.skip_ws();
+            match key.as_str() {
+                "install_folder_max_utf16" => {
+                    if seen & 1 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1;
+                    field_install_folder_max_utf16 = r.integer(-2147483648, 2147483647)? as i32;
+                }
+                _ => {
+                    return r.refuse("unknown_field");
+                }
+            }
+            r.skip_ws();
+            if r.at() != b',' {
+                break;
+            }
+            r.pos += 1;
+        }
+    }
+    if r.at() != b'}' {
+        return r.refuse("malformed");
+    }
+    r.pos += 1;
+    r.depth -= 1;
+    if field_install_folder_max_utf16 != 0 && !(1..=32767).contains(&field_install_folder_max_utf16) { return r.refuse("bad_value"); }
+    Ok(EngineLimits {
+        install_folder_max_utf16: field_install_folder_max_utf16,
+    })
+}
+
 fn decode_engine_manifest(r: &mut Reader) -> ::std::result::Result<EngineManifest, Refusal> {
     if r.at() != b'{' {
         return r.refuse("wrong_type");
@@ -2317,6 +2537,10 @@ fn decode_engine_manifest(r: &mut Reader) -> ::std::result::Result<EngineManifes
     let mut field_parts: ::std::vec::Vec<PartShape> = ::std::default::Default::default();
     let mut field_resources: ::std::option::Option<EngineResources> = None;
     let mut field_profile: ::std::collections::BTreeMap<::std::string::String, Raw> = ::std::default::Default::default();
+    let mut field_supported_extensions: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
+    let mut field_limits: ::std::option::Option<EngineLimits> = None;
+    let mut field_folders: ::std::collections::BTreeMap<::std::string::String, ::std::string::String> = ::std::default::Default::default();
+    let mut field_engine_ids: ::std::vec::Vec<::std::string::String> = ::std::default::Default::default();
     let mut seen: u32 = 0;
     r.skip_ws();
     if r.at() != b'}' {
@@ -2403,6 +2627,34 @@ fn decode_engine_manifest(r: &mut Reader) -> ::std::result::Result<EngineManifes
                     seen |= 512;
                     field_profile = r.raw_map()?;
                 }
+                "supported_extensions" => {
+                    if seen & 1024 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 1024;
+                    field_supported_extensions = r.str_list()?;
+                }
+                "limits" => {
+                    if seen & 2048 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 2048;
+                    field_limits = Some(decode_engine_limits(r)?);
+                }
+                "folders" => {
+                    if seen & 4096 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 4096;
+                    field_folders = str_map(r)?;
+                }
+                "engine_ids" => {
+                    if seen & 8192 != 0 {
+                        return r.refuse("duplicate_field");
+                    }
+                    seen |= 8192;
+                    field_engine_ids = r.str_list()?;
+                }
                 _ => {
                     return r.refuse("unknown_field");
                 }
@@ -2458,6 +2710,40 @@ fn decode_engine_manifest(r: &mut Reader) -> ::std::result::Result<EngineManifes
     for oa_element in field_profile.keys() {
     if !oa_element.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
     }
+    let n = field_supported_extensions.len();
+    if n > 64 { return r.refuse("bad_value"); }
+    for oa_element in field_supported_extensions.iter() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_supported_extensions.iter() {
+    if oa_element.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    }
+    let n = field_folders.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in field_folders.keys() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_folders.keys() {
+    if !oa_element.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b':' || c == b'_' || c == b'.' || c == b'-') { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_folders.values() {
+    let n = oa_element.len();
+    if !(1..=128).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_folders.values() {
+    if oa_element.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    }
+    let n = field_engine_ids.len();
+    if n > 16 { return r.refuse("bad_value"); }
+    for oa_element in field_engine_ids.iter() {
+    let n = oa_element.len();
+    if !(1..=64).contains(&n) { return r.refuse("bad_value"); }
+    }
+    for oa_element in field_engine_ids.iter() {
+    if oa_element.chars().any(char::is_control) { return r.refuse("bad_value"); }
+    }
     Ok(EngineManifest {
         name: field_name,
         version: field_version,
@@ -2469,6 +2755,10 @@ fn decode_engine_manifest(r: &mut Reader) -> ::std::result::Result<EngineManifes
         parts: field_parts,
         resources: field_resources,
         profile: field_profile,
+        supported_extensions: field_supported_extensions,
+        limits: field_limits,
+        folders: field_folders,
+        engine_ids: field_engine_ids,
     })
 }
 
@@ -2626,6 +2916,24 @@ impl JsonRecord for EngineResources {
         let mut r = Reader { buf: data, pos: 0, depth: 0 };
         r.skip_ws();
         let v = decode_engine_resources(&mut r)?;
+        r.skip_ws();
+        if r.pos < r.buf.len() {
+            return r.refuse("trailing_bytes");
+        }
+        Ok(v)
+    }
+}
+
+impl JsonRecord for EngineLimits {
+    fn to_json(&self) -> ::std::vec::Vec<u8> {
+        let mut out = ::std::vec::Vec::new();
+        enc_engine_limits(&mut out, self, 0);
+        out
+    }
+    fn from_json(data: &[u8]) -> ::std::result::Result<Self, Refusal> {
+        let mut r = Reader { buf: data, pos: 0, depth: 0 };
+        r.skip_ws();
+        let v = decode_engine_limits(&mut r)?;
         r.skip_ws();
         if r.pos < r.buf.len() {
             return r.refuse("trailing_bytes");

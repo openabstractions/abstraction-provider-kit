@@ -74,6 +74,24 @@ def _esc(out, s):
     out += b'"'
 
 
+def _strmap(out, m, depth):
+    keys = sorted(m, key=lambda k: k.encode("utf-8"))
+    if not keys:
+        out += b"{}"
+        return
+    out += b"{\n"
+    for i, k in enumerate(keys):
+        _pad(out, depth + 1)
+        _esc(out, k)
+        out += b": "
+        _esc(out, m[k])
+        if i + 1 < len(keys):
+            out += b","
+        out += b"\n"
+    _pad(out, depth)
+    out += b"}"
+
+
 def _write_list(out, v, depth, enc):
     if not v:
         out += b"[]"
@@ -269,13 +287,32 @@ class EngineResources:
 
 
 @dataclasses.dataclass(kw_only=True)
+class EngineLimits:
+    """Limits the engine's files place on where it is installed.
+    install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+    folder the engine's program runs from; Setup refuses a longer install folder
+    and names the limit."""
+
+    install_folder_max_utf16: int = 0
+
+
+@dataclasses.dataclass(kw_only=True)
 class EngineManifest:
     """One engine package's manifest, the package's oa-engine.json (provider kit
     KIT-PK1). name, version and publisher identify the package. serves names the
     services the engine serves by wire name, as its registration lists them.
     binding says how it is reached, builds pins its files per platform and
     backend, arguments and parts shape its launch, resources what the launch
-    leases, and profile holds the kit binding's options."""
+    leases, and profile holds the kit binding's options. supported_extensions
+    are the request extension keys the engine examines for the profiles of the
+    contracts it serves, which its registration declares for each of those
+    profiles. limits are what its files require of its install folder. folders
+    names folders relative to the package root, such as site-packages, whose
+    root the installer records for the installed package. engine_ids are the
+    EngineFact.id values the package provides; the installer resolves a model
+    offer's engine to the one package that lists it. A reader older than any of
+    these fields refuses a manifest that sets it, so only packages that need
+    them set them."""
 
     name: str = ""
     version: str = ""
@@ -287,6 +324,10 @@ class EngineManifest:
     parts: list[PartShape] = dataclasses.field(default_factory=list)
     resources: EngineResources | None = None
     profile: dict[str, bytes | str] = dataclasses.field(default_factory=dict)
+    supported_extensions: list[str] = dataclasses.field(default_factory=list)
+    limits: EngineLimits | None = None
+    folders: dict[str, str] = dataclasses.field(default_factory=dict)
+    engine_ids: list[str] = dataclasses.field(default_factory=list)
 
 
 def _write_engine_binding(out, v, depth):
@@ -717,6 +758,24 @@ def _write_engine_resources(out, v, depth):
     out += b"}"
 
 
+def _write_engine_limits(out, v, depth):
+    if type(v.install_folder_max_utf16) is not int: raise Refusal("wrong_type", 0)
+    if v.install_folder_max_utf16 != 0 and (v.install_folder_max_utf16 < 1 or v.install_folder_max_utf16 > 32767): raise Refusal("bad_value", 0)
+    out += b"{"
+    first = True
+    if v.install_folder_max_utf16 != 0:
+        first = False
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "install_folder_max_utf16")
+        out += b": "
+        _num(out, v.install_folder_max_utf16)
+    if not first:
+        out += b"\n"
+        _pad(out, depth)
+    out += b"}"
+
+
 def _write_engine_manifest(out, v, depth):
     if isinstance(v.name, str):
         _size = len(v.name.encode("utf-8", "surrogatepass"))
@@ -761,6 +820,47 @@ def _write_engine_manifest(out, v, depth):
     if isinstance(v.profile, dict):
         for oa_element in v.profile:
             if isinstance(oa_element, str) and not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in oa_element): raise Refusal("bad_value", 0)
+    if isinstance(v.supported_extensions, list):
+        _size = len(v.supported_extensions)
+        if _size > 64: raise Refusal("bad_value", 0)
+    if isinstance(v.supported_extensions, list):
+        for oa_element in v.supported_extensions:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.supported_extensions, list):
+        for oa_element in v.supported_extensions:
+            if isinstance(oa_element, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise Refusal("bad_value", 0)
+    if isinstance(v.folders, dict):
+        _size = len(v.folders)
+        if _size > 16: raise Refusal("bad_value", 0)
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders:
+            if isinstance(oa_element, str) and not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in oa_element): raise Refusal("bad_value", 0)
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders.values():
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 128: raise Refusal("bad_value", 0)
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders.values():
+            if isinstance(oa_element, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise Refusal("bad_value", 0)
+    if isinstance(v.engine_ids, list):
+        _size = len(v.engine_ids)
+        if _size > 16: raise Refusal("bad_value", 0)
+    if isinstance(v.engine_ids, list):
+        for oa_element in v.engine_ids:
+            if isinstance(oa_element, str):
+                _size = len(oa_element.encode("utf-8", "surrogatepass"))
+                if _size < 1 or _size > 64: raise Refusal("bad_value", 0)
+    if isinstance(v.engine_ids, list):
+        for oa_element in v.engine_ids:
+            if isinstance(oa_element, str) and any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise Refusal("bad_value", 0)
     out += b"{"
     out += b"\n"
     _pad(out, depth + 1)
@@ -824,6 +924,34 @@ def _write_engine_manifest(out, v, depth):
         _esc(out, "profile")
         out += b": "
         _rawmap(out, v.profile, depth + 1)
+    if v.supported_extensions:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "supported_extensions")
+        out += b": "
+        _strs(out, v.supported_extensions, depth + 1)
+    if v.limits is not None:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "limits")
+        out += b": "
+        _write_engine_limits(out, v.limits, depth + 1)
+    if v.folders:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "folders")
+        out += b": "
+        _strmap(out, v.folders, depth + 1)
+    if v.engine_ids:
+        out += b","
+        out += b"\n"
+        _pad(out, depth + 1)
+        _esc(out, "engine_ids")
+        out += b": "
+        _strs(out, v.engine_ids, depth + 1)
     out += b"\n"
     _pad(out, depth)
     out += b"}"
@@ -1141,6 +1269,37 @@ class _Reader:
             raise self.refuse("malformed")
         self.pos += 1
         self.depth -= 1
+
+    def str_map(self):
+        if self.at() != _LBRACE:
+            raise self.refuse("wrong_type")
+        self.enter()
+        self.pos += 1
+        out = {}
+        self.ws()
+        if self.at() != _RBRACE:
+            while True:
+                self.ws()
+                if self.at() != _QUOTE:
+                    raise self.refuse("malformed")
+                k = self.string()
+                if k in out:
+                    raise self.refuse("duplicate_key")
+                self.ws()
+                if self.at() != _COLON:
+                    raise self.refuse("malformed")
+                self.pos += 1
+                self.ws()
+                out[k] = self.string()
+                self.ws()
+                if self.at() != _COMMA:
+                    break
+                self.pos += 1
+        if self.at() != _RBRACE:
+            raise self.refuse("malformed")
+        self.pos += 1
+        self.depth -= 1
+        return out
 
 
 def _read_list(r, elem):
@@ -1742,6 +1901,44 @@ def _read_engine_resources(r):
     return v
 
 
+def _read_engine_limits(r):
+    if r.at() != _LBRACE:
+        raise r.refuse("wrong_type")
+    r.enter()
+    r.pos += 1
+    v = EngineLimits()
+    seen = 0
+    r.ws()
+    if r.at() != _RBRACE:
+        while True:
+            r.ws()
+            if r.at() != _QUOTE:
+                raise r.refuse("malformed")
+            key = r.string()
+            r.ws()
+            if r.at() != _COLON:
+                raise r.refuse("malformed")
+            r.pos += 1
+            r.ws()
+            if key == "install_folder_max_utf16":
+                if seen & 1:
+                    raise r.refuse("duplicate_field")
+                seen |= 1
+                v.install_folder_max_utf16 = r.integer(-2147483648, 2147483647)
+            else:
+                raise r.refuse("unknown_field")
+            r.ws()
+            if r.at() != _COMMA:
+                break
+            r.pos += 1
+    if r.at() != _RBRACE:
+        raise r.refuse("malformed")
+    r.pos += 1
+    r.depth -= 1
+    if v.install_folder_max_utf16 != 0 and (v.install_folder_max_utf16 < 1 or v.install_folder_max_utf16 > 32767): raise r.refuse("bad_value")
+    return v
+
+
 def _read_engine_manifest(r):
     if r.at() != _LBRACE:
         raise r.refuse("wrong_type")
@@ -1811,6 +2008,26 @@ def _read_engine_manifest(r):
                     raise r.refuse("duplicate_field")
                 seen |= 512
                 v.profile = r.raw_map()
+            elif key == "supported_extensions":
+                if seen & 1024:
+                    raise r.refuse("duplicate_field")
+                seen |= 1024
+                v.supported_extensions = r.str_list()
+            elif key == "limits":
+                if seen & 2048:
+                    raise r.refuse("duplicate_field")
+                seen |= 2048
+                v.limits = _read_engine_limits(r)
+            elif key == "folders":
+                if seen & 4096:
+                    raise r.refuse("duplicate_field")
+                seen |= 4096
+                v.folders = r.str_map()
+            elif key == "engine_ids":
+                if seen & 8192:
+                    raise r.refuse("duplicate_field")
+                seen |= 8192
+                v.engine_ids = r.str_list()
             else:
                 raise r.refuse("unknown_field")
             r.ws()
@@ -1856,6 +2073,40 @@ def _read_engine_manifest(r):
     if isinstance(v.profile, dict):
         for oa_element in v.profile:
             if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-" for c in oa_element): raise r.refuse("bad_value")
+    _size = len(v.supported_extensions)
+    if _size > 64: raise r.refuse("bad_value")
+    if isinstance(v.supported_extensions, list):
+        for oa_element in v.supported_extensions:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if isinstance(v.supported_extensions, list):
+        for oa_element in v.supported_extensions:
+            if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise r.refuse("bad_value")
+    _size = len(v.folders)
+    if _size > 16: raise r.refuse("bad_value")
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders:
+            if not all(c in "abcdefghijklmnopqrstuvwxyz0123456789_.:-" for c in oa_element): raise r.refuse("bad_value")
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders.values():
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 128: raise r.refuse("bad_value")
+    if isinstance(v.folders, dict):
+        for oa_element in v.folders.values():
+            if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise r.refuse("bad_value")
+    _size = len(v.engine_ids)
+    if _size > 16: raise r.refuse("bad_value")
+    if isinstance(v.engine_ids, list):
+        for oa_element in v.engine_ids:
+            _size = len(oa_element.encode("utf-8", "surrogatepass"))
+            if _size < 1 or _size > 64: raise r.refuse("bad_value")
+    if isinstance(v.engine_ids, list):
+        for oa_element in v.engine_ids:
+            if any(c < "\x20" or "\x7f" <= c <= "\x9f" for c in oa_element): raise r.refuse("bad_value")
     return v
 
 
@@ -1878,6 +2129,7 @@ _JSON_RECORDS = {
     ArgumentGroup: (_write_argument_group, _read_argument_group),
     PartShape: (_write_part_shape, _read_part_shape),
     EngineResources: (_write_engine_resources, _read_engine_resources),
+    EngineLimits: (_write_engine_limits, _read_engine_limits),
     EngineManifest: (_write_engine_manifest, _read_engine_manifest),
 }
 

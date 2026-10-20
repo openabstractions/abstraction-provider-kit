@@ -321,12 +321,29 @@ struct EngineResources {
     std::optional<std::int64_t> memory_limit;
 };
 
+// Limits the engine's files place on where it is installed.
+// install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+// folder the engine's program runs from; Setup refuses a longer install folder
+// and names the limit.
+struct EngineLimits {
+    std::int32_t install_folder_max_utf16 = 0;
+};
+
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
 // services the engine serves by wire name, as its registration lists them.
 // binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
-// leases, and profile holds the kit binding's options.
+// leases, and profile holds the kit binding's options. supported_extensions are
+// the request extension keys the engine examines for the profiles of the
+// contracts it serves, which its registration declares for each of those
+// profiles. limits are what its files require of its install folder. folders
+// names folders relative to the package root, such as site-packages, whose root
+// the installer records for the installed package. engine_ids are the
+// EngineFact.id values the package provides; the installer resolves a model
+// offer's engine to the one package that lists it. A reader older than any of
+// these fields refuses a manifest that sets it, so only packages that need them
+// set them.
 struct EngineManifest {
     std::string name;
     std::string version;
@@ -338,6 +355,10 @@ struct EngineManifest {
     std::vector<PartShape> parts;
     std::optional<EngineResources> resources;
     std::map<std::string, Raw> profile;
+    std::vector<std::string> supported_extensions;
+    std::optional<EngineLimits> limits;
+    std::map<std::string, std::string> folders;
+    std::vector<std::string> engine_ids;
 };
 
 // Codec machinery. Nothing here is API; it may change in any release.
@@ -436,6 +457,22 @@ inline void esc(std::string& out, const std::string& s) {
     out += '"';
 }
 
+inline void strmap(std::string& out, const std::map<std::string, std::string>& m, int depth) {
+    if (m.empty()) { out += "{}"; return; }
+    out += "{\n";
+    std::size_t i = 0;
+    for (const auto& kv : m) {
+        pad(out, depth + 1);
+        esc(out, kv.first);
+        out += ": ";
+        esc(out, kv.second);
+        if (++i < m.size()) out += ',';
+        out += '\n';
+    }
+    pad(out, depth);
+    out += '}';
+}
+
 template <typename T>
 inline void enc_list(std::string& out, const std::vector<T>& v, int depth,
                      void (*enc)(std::string&, const T&, int)) {
@@ -458,6 +495,7 @@ inline void enc_engine_build(std::string&, const EngineBuild&, int);
 inline void enc_argument_group(std::string&, const ArgumentGroup&, int);
 inline void enc_part_shape(std::string&, const PartShape&, int);
 inline void enc_engine_resources(std::string&, const EngineResources&, int);
+inline void enc_engine_limits(std::string&, const EngineLimits&, int);
 inline void enc_engine_manifest(std::string&, const EngineManifest&, int);
 
 inline void enc_engine_binding(std::string& out, const EngineBinding& v, int depth) {
@@ -836,6 +874,22 @@ inline void enc_engine_resources(std::string& out, const EngineResources& v, int
     out += '}';
 }
 
+inline void enc_engine_limits(std::string& out, const EngineLimits& v, int depth) {
+    if (v.install_folder_max_utf16 != 0 && (v.install_folder_max_utf16 < 1 || v.install_folder_max_utf16 > 32767)) throw Refusal("bad_value",0);
+    out += '{';
+    bool first = true;
+    if (v.install_folder_max_utf16 != 0) {
+        first = false;
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "install_folder_max_utf16");
+        out += ": ";
+        num(out, v.install_folder_max_utf16);
+    }
+    if (!first) { out += '\n'; pad(out, depth); }
+    out += '}';
+}
+
 inline void enc_engine_manifest(std::string& out, const EngineManifest& v, int depth) {
     if (const auto n = static_cast<std::uint64_t>(v.name.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
     for (const char ch : v.name) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
@@ -859,6 +913,33 @@ inline void enc_engine_manifest(std::string& out, const EngineManifest& v, int d
     }
     for (const auto& oaEntry : v.profile) { const auto& oaElement = oaEntry.first;
     for (const char ch : oaElement) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.supported_extensions.size()); n > 64ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.supported_extensions) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaElement : v.supported_extensions) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.folders.size()); n > 16ULL) throw Refusal("bad_value",0);
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.first;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.first;
+    for (const char ch : oaElement) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) throw Refusal("bad_value",0); }
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.second;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.second;
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.engine_ids.size()); n > 16ULL) throw Refusal("bad_value",0);
+    for (const auto& oaElement : v.engine_ids) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 64ULL) throw Refusal("bad_value",0);
+    }
+    for (const auto& oaElement : v.engine_ids) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) throw Refusal("bad_value",0); }
     }
     out += '{';
     out += '\n';
@@ -925,6 +1006,38 @@ inline void enc_engine_manifest(std::string& out, const EngineManifest& v, int d
         esc(out, "profile");
         out += ": ";
         rawmap(out, v.profile, depth + 1);
+    }
+    if (!v.supported_extensions.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "supported_extensions");
+        out += ": ";
+        strs(out, v.supported_extensions, depth + 1);
+    }
+    if (v.limits.has_value()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "limits");
+        out += ": ";
+        enc_engine_limits(out, *v.limits, depth + 1);
+    }
+    if (!v.folders.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "folders");
+        out += ": ";
+        strmap(out, v.folders, depth + 1);
+    }
+    if (!v.engine_ids.empty()) {
+        out += ',';
+        out += '\n';
+        pad(out, depth + 1);
+        esc(out, "engine_ids");
+        out += ": ";
+        strs(out, v.engine_ids, depth + 1);
     }
     out += '\n';
     pad(out, depth);
@@ -1229,6 +1342,34 @@ struct Reader {
     }
 };
 
+inline std::map<std::string, std::string> str_map(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    std::map<std::string, std::string> out;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string k = r.str();
+            if (out.count(k) != 0) r.refuse("duplicate_key");
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            out[k] = r.str();
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    return out;
+}
+
 template <typename T>
 inline std::vector<T> decode_list(Reader& r, T (*elem)(Reader&)) {
     if (r.at() != '[') r.refuse("wrong_type");
@@ -1259,6 +1400,7 @@ inline EngineBuild decode_engine_build(Reader& r);
 inline ArgumentGroup decode_argument_group(Reader& r);
 inline PartShape decode_part_shape(Reader& r);
 inline EngineResources decode_engine_resources(Reader& r);
+inline EngineLimits decode_engine_limits(Reader& r);
 inline EngineManifest decode_engine_manifest(Reader& r);
 
 inline EngineBinding decode_engine_binding(Reader& r) {
@@ -1761,6 +1903,41 @@ inline EngineResources decode_engine_resources(Reader& r) {
     return v;
 }
 
+inline EngineLimits decode_engine_limits(Reader& r) {
+    if (r.at() != '{') r.refuse("wrong_type");
+    r.enter();
+    ++r.pos;
+    EngineLimits v;
+    std::uint32_t seen = 0;
+    r.skip_ws();
+    if (r.at() != '}') {
+        for (;;) {
+            r.skip_ws();
+            if (r.at() != '"') r.refuse("malformed");
+            const std::string key = r.str();
+            r.skip_ws();
+            if (r.at() != ':') r.refuse("malformed");
+            ++r.pos;
+            r.skip_ws();
+            if (key == "install_folder_max_utf16") {
+                if (seen & 1u) r.refuse("duplicate_field");
+                seen |= 1u;
+                v.install_folder_max_utf16 = static_cast<std::int32_t>(r.integer(INT32_MIN, INT32_MAX));
+            } else {
+                r.refuse("unknown_field");
+            }
+            r.skip_ws();
+            if (r.at() != ',') break;
+            ++r.pos;
+        }
+    }
+    if (r.at() != '}') r.refuse("malformed");
+    ++r.pos;
+    --r.depth;
+    if (v.install_folder_max_utf16 != 0 && (v.install_folder_max_utf16 < 1 || v.install_folder_max_utf16 > 32767)) r.refuse("bad_value");
+    return v;
+}
+
 inline EngineManifest decode_engine_manifest(Reader& r) {
     if (r.at() != '{') r.refuse("wrong_type");
     r.enter();
@@ -1817,6 +1994,22 @@ inline EngineManifest decode_engine_manifest(Reader& r) {
                 if (seen & 512u) r.refuse("duplicate_field");
                 seen |= 512u;
                 v.profile = r.raw_map();
+            } else if (key == "supported_extensions") {
+                if (seen & 1024u) r.refuse("duplicate_field");
+                seen |= 1024u;
+                v.supported_extensions = r.str_list();
+            } else if (key == "limits") {
+                if (seen & 2048u) r.refuse("duplicate_field");
+                seen |= 2048u;
+                v.limits = decode_engine_limits(r);
+            } else if (key == "folders") {
+                if (seen & 4096u) r.refuse("duplicate_field");
+                seen |= 4096u;
+                v.folders = str_map(r);
+            } else if (key == "engine_ids") {
+                if (seen & 8192u) r.refuse("duplicate_field");
+                seen |= 8192u;
+                v.engine_ids = r.str_list();
             } else {
                 r.refuse("unknown_field");
             }
@@ -1851,6 +2044,33 @@ inline EngineManifest decode_engine_manifest(Reader& r) {
     }
     for (const auto& oaEntry : v.profile) { const auto& oaElement = oaEntry.first;
     for (const char ch : oaElement) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.supported_extensions.size()); n > 64ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.supported_extensions) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaElement : v.supported_extensions) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.folders.size()); n > 16ULL) r.refuse("bad_value");
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.first;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.first;
+    for (const char ch : oaElement) { const auto c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == ':' || c == '_' || c == '.' || c == '-')) r.refuse("bad_value"); }
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.second;
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 128ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaEntry : v.folders) { const auto& oaElement = oaEntry.second;
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
+    }
+    if (const auto n = static_cast<std::uint64_t>(v.engine_ids.size()); n > 16ULL) r.refuse("bad_value");
+    for (const auto& oaElement : v.engine_ids) {
+    if (const auto n = static_cast<std::uint64_t>(oaElement.size()); n < 1ULL || n > 64ULL) r.refuse("bad_value");
+    }
+    for (const auto& oaElement : v.engine_ids) {
+    for (std::size_t i = 0; i < oaElement.size(); ++i) { const auto c = static_cast<unsigned char>(oaElement[i]); if (c < 0x20 || c == 0x7f || (c == 0xc2 && i + 1 < oaElement.size() && static_cast<unsigned char>(oaElement[i + 1]) <= 0x9f)) r.refuse("bad_value"); }
     }
     return v;
 }
@@ -1993,6 +2213,21 @@ template <> inline EngineResources from_json<EngineResources>(std::string_view d
     detail::Reader r{data};
     r.skip_ws();
     EngineResources v = detail::decode_engine_resources(r);
+    r.skip_ws();
+    if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
+    return v;
+}
+
+inline std::string to_json(const EngineLimits& v) {
+    std::string out;
+    detail::enc_engine_limits(out, v, 0);
+    return out;
+}
+
+template <> inline EngineLimits from_json<EngineLimits>(std::string_view data) {
+    detail::Reader r{data};
+    r.skip_ws();
+    EngineLimits v = detail::decode_engine_limits(r);
     r.skip_ws();
     if (r.pos < r.buf.size()) r.refuse("trailing_bytes");
     return v;

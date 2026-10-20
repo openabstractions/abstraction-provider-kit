@@ -49,12 +49,29 @@ export interface EngineBuild {
   review: string;
 }
 
+// Limits the engine's files place on where it is installed.
+// install_folder_max_utf16 is the longest path, in UTF-16 code units, of the
+// folder the engine's program runs from; Setup refuses a longer install folder
+// and names the limit.
+export interface EngineLimits {
+  installFolderMaxUtf16: number;
+}
+
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
 // services the engine serves by wire name, as its registration lists them.
 // binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
-// leases, and profile holds the kit binding's options.
+// leases, and profile holds the kit binding's options. supported_extensions are
+// the request extension keys the engine examines for the profiles of the
+// contracts it serves, which its registration declares for each of those
+// profiles. limits are what its files require of its install folder. folders
+// names folders relative to the package root, such as site-packages, whose root
+// the installer records for the installed package. engine_ids are the
+// EngineFact.id values the package provides; the installer resolves a model
+// offer's engine to the one package that lists it. A reader older than any of
+// these fields refuses a manifest that sets it, so only packages that need them
+// set them.
 export interface EngineManifest {
   name: string;
   version: string;
@@ -66,6 +83,10 @@ export interface EngineManifest {
   parts: PartShape[];
   resources: EngineResources | null;
   profile: { [key: string]: string | Uint8Array };
+  supportedExtensions: string[];
+  limits: EngineLimits | null;
+  folders: { [key: string]: string };
+  engineIds: string[];
 }
 
 // What a launch leases (RES-L9): the device, the base bytes, and per-unit costs
@@ -90,6 +111,7 @@ export interface JsonRecords {
   ArgumentGroup: ArgumentGroup;
   PartShape: PartShape;
   EngineResources: EngineResources;
+  EngineLimits: EngineLimits;
   EngineManifest: EngineManifest;
 }
 
@@ -160,6 +182,8 @@ export declare function newArgumentGroup(): ArgumentGroup;
 export declare function newEngineBinding(): EngineBinding;
 
 export declare function newEngineBuild(): EngineBuild;
+
+export declare function newEngineLimits(): EngineLimits;
 
 export declare function newEngineManifest(): EngineManifest;
 

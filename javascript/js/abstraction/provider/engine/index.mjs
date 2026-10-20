@@ -15,6 +15,7 @@ export {
   newArgumentGroup,
   newEngineBinding,
   newEngineBuild,
+  newEngineLimits,
   newEngineManifest,
   newEngineResources,
   newPackageArchive,
