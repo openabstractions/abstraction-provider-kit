@@ -58,6 +58,11 @@ type ImageConfig struct {
 	Record func(inference.Record)
 	// OnError receives provider faults, including a failed journal append.
 	OnError func(error)
+	// EngineBindings, assigned before the provider serves, names each engine
+	// the provider launches on this machine with its binding kind and reason.
+	// Describe states them on every service the endpoint serves
+	// (service.Host.EngineBindings). Nil states none.
+	EngineBindings func() []router.Engine
 }
 
 // EngineConfig is a managed engine provider's setup: one local host that
@@ -87,6 +92,8 @@ type EngineConfig struct {
 	ImageFields func(extensions map[string]string) (map[string]any, string)
 	Record      func(inference.Record)
 	OnError     func(error)
+	// EngineBindings is ImageConfig's: each engine's binding and reason.
+	EngineBindings func() []router.Engine
 }
 
 // DefaultAuditPath is the audit journal beside a provider's content record
@@ -160,12 +167,17 @@ func NewDesignatedContent(name, storeRoot, recordPath string, runtimePrograms []
 			return errors.New("providerhost: content caller unproven")
 		}
 		program, err := identity.SubjectProgram(peer, listen.Program.Path)
+		// The designated host serves on the runtime leaf, which admits only
+		// the starting runtime's process.
 		if err != nil || !runtimeAllowed(program) && !identity.SameSubjectProgram(program, self) {
 			return errors.New("providerhost: content caller not designated")
 		}
 		// Every open, read and upload call names its digest here; a copy
-		// named within a reader's idle lifetime is still being read.
-		access.touch(digest)
+		// named within a reader's idle lifetime is still being read. A
+		// Missing call opens nothing and marks nothing (STO-R14).
+		if !storageService.MissingCallFrom(ctx) {
+			access.touch(digest)
+		}
 		return nil
 	}
 	if err := os.MkdirAll(storeRoot, 0o700); err != nil {
@@ -232,7 +244,8 @@ func NewImage(cfg ImageConfig) (*Host, error) {
 	}
 	return newEngine(EngineConfig{Endpoint: cfg.Endpoint, RuntimePrograms: cfg.RuntimePrograms, Host: cfg.Host, Profiles: []string{router.ProfileImage},
 		ImageEngine: cfg.Engine, HTTP: cfg.HTTP, Admit: cfg.Admit, StoreRoot: cfg.StoreRoot, RecordPath: cfg.RecordPath, AuditPath: cfg.AuditPath,
-		MaxImageBytes: cfg.MaxImageBytes, ImageFields: cfg.ImageFields, Record: cfg.Record, OnError: cfg.OnError}, false)
+		MaxImageBytes: cfg.MaxImageBytes, ImageFields: cfg.ImageFields, Record: cfg.Record, OnError: cfg.OnError,
+		EngineBindings: cfg.EngineBindings}, false)
 }
 
 // NewEngine builds a leaf provider, as NewImage does, for a managed engine
@@ -324,6 +337,12 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 	}
 	routes := router.New(cfg.Host)
 	providerCfg := inference.Config{Router: routes, HTTP: cfg.HTTP, Admit: cfg.Admit, Record: cfg.Record, OnError: cfg.OnError,
+		LocalHTTP: func(_ context.Context, host *router.Host) (*http.Client, error) {
+			if host != cfg.Host || cfg.HTTP == nil {
+				return nil, errors.New("providerhost: local engine route unavailable")
+			}
+			return cfg.HTTP, nil
+		},
 		MaxImageBytes: cfg.MaxImageBytes, MaxAudioBytes: audioLimit, MaxSpeechBytes: speechLimit,
 		ImageFields: cfg.ImageFields, ImageFieldsHost: cfg.Host,
 		Decide: func(ctx context.Context, subject inference.Subject, action, resource string) (string, error) {
@@ -361,15 +380,23 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 		_ = component.Close()
 		return nil, err
 	}
+	h.Service.EngineBindings = cfg.EngineBindings
 	return h, nil
 }
+
+// OutputCallBudget is this writer's own limit for one content-writer call:
+// the longest is a commit of an output up to its bound, which the store syncs
+// to disk before it answers. The commit's context, which carries the
+// caller's deadline, bounds the whole upload and, when it ends sooner, each
+// call (abstraction-ipc IPC-D1).
+const OutputCallBudget = 35 * time.Second
 
 // OutputWriter is the provider's preparer of generated-output commits for
 // this store (inference Config.PrepareContentWrite): limit gives a
 // profile's output bound for a media type, and refuses one the provider
 // does not publish. Each commit is uploaded under a single-use request id
 // through this store's content writer on endpoint, the provider's own,
-// which only this executable reaches as a server. Only a designated
+// which must answer from this process. Only a designated
 // runtime's subject is served. An image's media type is the one its bytes
 // sniff as, and must be an image type; any other output must match its
 // declared type. Every provider this package composes and the model host
@@ -382,11 +409,15 @@ func (c *DesignatedContent) OutputWriter(endpoint string, limit func(profile, me
 	if err != nil {
 		return nil, err
 	}
+	process, err := identity.SelfProcess()
+	if err != nil {
+		return nil, err
+	}
 	principal := identity.User{Kind: "posix", UID: os.Getuid()}
 	if runtime.GOOS == "windows" {
 		principal = identity.User{Kind: "windows", SID: current.Uid}
 	}
-	writer := listen.FrameClient{Endpoint: endpoint, Server: &listen.ServerExpectation{Principal: principal, Program: c.Self}, Timeout: 35 * time.Second, MaxFrame: 1 << 20, Sessions: true}
+	writer := listen.FrameClient{Endpoint: endpoint, Server: &listen.ServerExpectation{Principal: principal, Program: c.Self, Process: &process}, Timeout: OutputCallBudget, MaxFrame: 1 << 20, Sessions: true}
 	return func(ctx context.Context, subject inference.Subject, profile, media string, max int64) (inference.ContentCommitter, inference.ContentOutcome) {
 		bound, ok := limit(profile, media)
 		if ctx.Err() != nil || !c.Runtime(subject.Program) || !ok || max < 1 || max > bound {

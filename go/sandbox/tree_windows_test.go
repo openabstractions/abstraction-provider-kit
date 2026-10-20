@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/openabstractions/abstraction-identity/go/privatedir"
 	"golang.org/x/sys/windows"
@@ -76,17 +77,15 @@ func TestCapturedTreeSurvivesAProcessExitAfterTheParentWrite(t *testing.T) {
 			if object := disk.TreeEdit.Objects[1]; object.Path != path || object.ID == "" || object.Before != before {
 				t.Fatalf("child descriptor was captured after the parent effect: %+v", object)
 			}
-			want := before
+			// Another sandbox's entry, added while the child holds the
+			// rewrite the stopped parent write left, stays; the rest of the
+			// child gets its captured form back (KIT-S2).
+			var external *windows.SID
 			if foreign {
-				sid, err := deriveSID("oa.tree-external")
-				if err != nil {
+				if external, err = deriveSID("oa.tree-external"); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := rewriteDACL(path, "", func(d string) (string, error) { return withAttributeACE(d, sid.String()) }); err != nil {
-					t.Fatal(err)
-				}
-				want, err = snapshot(path)
-				if err != nil {
+				if _, err := rewriteDACL(path, "", time.Now().Add(editLockWait), func(d string) (string, error) { return withAttributeACE(d, external.String()) }); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -94,8 +93,21 @@ func TestCapturedTreeSurvivesAProcessExitAfterTheParentWrite(t *testing.T) {
 			if err != nil || !out.ProfileDeleted || foreign != slices.Contains(out.Changed, path) {
 				t.Fatalf("capture recovery: %+v %v", out, err)
 			}
-			if actual, err := snapshot(path); err != nil || actual != want {
-				t.Fatalf("child after recovery %q (%v), want %q", actual, err, want)
+			actual, err := snapshot(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if foreign {
+				_, _, list, err := readSecurity(path, "")
+				if err != nil || !hasAttributeEntry(list, external.String()) {
+					t.Fatalf("child after recovery lost the other sandbox's entry: %q (%v)", actual, err)
+				}
+				if actual, err = withoutSID(actual, external); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if actual != before {
+				t.Fatalf("child after recovery %q, want %q", actual, before)
 			}
 		})
 	}
@@ -160,7 +172,7 @@ func TestLegacyManifestCapturesOnlyItsCurrentRecoveryFacts(t *testing.T) {
 	r := privateTreeRig(t)
 	r.install(t)
 	path := filepath.Join(r.state, "cache")
-	if _, err := rewriteDACL(path, "", protectedExplicit); err != nil {
+	if _, err := rewriteDACL(path, "", time.Now().Add(editLockWait), protectedExplicit); err != nil {
 		t.Fatal(err)
 	}
 	before, err := snapshot(path)

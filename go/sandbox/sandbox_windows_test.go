@@ -3,93 +3,69 @@ package sandbox
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/go/recordfile"
 	"golang.org/x/sys/windows"
 )
 
 // profileSeq numbers the profiles of one test process.
 var profileSeq atomic.Int32
 
-func TestManifestRenameWithReadHeldDestination(t *testing.T) {
-	for _, releaseReader := range []bool{true, false} {
-		t.Run(strconv.FormatBool(releaseReader), func(t *testing.T) {
-			dir := t.TempDir()
-			target := filepath.Join(dir, "sandbox.json")
-			prior := []byte("old manifest")
-			if err := os.WriteFile(target, prior, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			name, err := windows.UTF16PtrFromString(target)
-			if err != nil {
-				t.Fatal(err)
-			}
-			handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-				nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			closeReader := func() {
-				if handle != windows.InvalidHandle {
-					if err := windows.CloseHandle(handle); err != nil {
-						t.Fatal(err)
-					}
-					handle = windows.InvalidHandle
-				}
-			}
-			t.Cleanup(closeReader)
-			denied := func(err error) bool {
-				return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
-			}
-			if releaseReader {
-				src := filepath.Join(dir, "staged")
-				data := []byte("new manifest")
-				if err := os.WriteFile(src, data, 0o600); err != nil {
-					t.Fatal(err)
-				}
-				attempts := 0
-				if err := retryManifestRename(func() error {
-					attempts++
-					err := os.Rename(src, target)
-					if attempts <= 3 {
-						if !denied(err) {
-							t.Fatalf("held destination attempt %d: %v", attempts, err)
-						}
-						if attempts == 3 {
-							closeReader()
-						}
-					} else if err != nil && !denied(err) {
-						t.Fatalf("released destination: %v", err)
-					}
-					return err
-				}); err != nil || attempts < 4 || attempts > 5 {
-					t.Fatalf("replacement after reader released: %d attempts, %v", attempts, err)
-				}
-				if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, data) {
-					t.Fatalf("replacement readback: %q, %v", got, err)
-				}
-				if leaves, err := os.ReadDir(dir); err != nil || len(leaves) != 1 || leaves[0].Name() != "sandbox.json" {
-					t.Fatalf("replacement left temporary manifest: %v, %v", leaves, err)
-				}
-				return
-			}
-			if err := writeManifest(target, &Manifest{}); !denied(err) {
-				t.Fatalf("persistent sharing refusal: %v", err)
-			}
-			if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, prior) {
-				t.Fatalf("failed replacement changed manifest: %q, %v", got, err)
-			}
-			if leaves, err := os.ReadDir(dir); err != nil || len(leaves) != 1 || leaves[0].Name() != "sandbox.json" {
-				t.Fatalf("failed replacement left temporary manifest: %v, %v", leaves, err)
-			}
-		})
+// A reader of the manifest shares delete, so it never delays a manifest
+// replace and keeps reading the previous manifest. A holder without delete
+// sharing refuses the replace at once and leaves the manifest unchanged.
+func TestManifestReplacePassesAHeldRead(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "sandbox.json")
+	if err := writeManifest(target, &Manifest{Profile: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := recordfile.Open(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := writeManifest(target, &Manifest{Profile: "new"}); err != nil {
+		t.Fatalf("replace while a reader holds the manifest: %v", err)
+	}
+	if now, err := readShared(target); err != nil || !bytes.Contains(now, []byte(`"new"`)) {
+		t.Fatalf("replaced manifest %q, %v", now, err)
+	}
+	if old, err := io.ReadAll(reader); err != nil || !bytes.Contains(old, []byte(`"old"`)) {
+		t.Fatalf("held read %q, %v; want the previous manifest", old, err)
+	}
+	prior, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+		nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	if err := writeManifest(target, &Manifest{}); !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		t.Fatalf("replace under a holder without delete sharing: %v", err)
+	}
+	if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, prior) {
+		t.Fatalf("failed replacement changed manifest: %q, %v", got, err)
+	}
+	if leaves, err := os.ReadDir(dir); err != nil || len(leaves) != 1 || leaves[0].Name() != "sandbox.json" {
+		t.Fatalf("failed replacement left a temporary manifest: %v, %v", leaves, err)
 	}
 }
 
@@ -585,6 +561,107 @@ func logRemovalACL(t *testing.T, m *Manifest, captureErr error) {
 	}
 }
 
+// ownChanges returns the paths of a removal's Changed that this rig answers
+// for. The folders above the rig's own folder are shared with every sandbox
+// that other tests and other test processes install at the same time, and
+// each adds and removes its own container's entry there. On such a folder a
+// change is the rig's when, with every other app container's entries left
+// out, the access list differs from its snapshot or still names this
+// container. Every path in the rig's own folder answers strictly.
+func (r *rig) ownChanges(t *testing.T, m *Manifest, changed []string) []string {
+	t.Helper()
+	var own []string
+	for _, path := range changed {
+		if !r.sharedAncestor(path) || m == nil {
+			own = append(own, path)
+			continue
+		}
+		i := slices.IndexFunc(m.Grants, func(e Entry) bool { return strings.EqualFold(e.Path, path) })
+		if i < 0 {
+			own = append(own, path)
+			continue
+		}
+		e := m.Grants[i]
+		same, err := sameApartFromOtherContainers(e.Path, e.ID, e.Before, m.SID)
+		if err != nil {
+			t.Logf("compare the shared folder %s: %v", path, err)
+		}
+		if err != nil || !same {
+			own = append(own, path)
+		}
+	}
+	return own
+}
+
+// sharedAncestor reports whether path is a folder strictly above the rig's
+// own folder.
+func (r *rig) sharedAncestor(path string) bool {
+	rel, err := filepath.Rel(path, r.dir)
+	return err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+}
+
+// sameApartFromOtherContainers compares path's access list with its
+// snapshot, leaving out entries that name an app container other than sid,
+// and requires the list to name sid nowhere.
+func sameApartFromOtherContainers(path, id, before, sid string) (bool, error) {
+	container, err := windows.StringToSid(sid)
+	if err != nil {
+		return false, err
+	}
+	after, err := snapshotID(path, id)
+	if err != nil {
+		return false, err
+	}
+	_, acl, err := daclOfID(path, id)
+	if err != nil {
+		return false, err
+	}
+	list, err := entries(acl)
+	if err != nil {
+		return false, err
+	}
+	if namesSID(list, sid) {
+		return false, nil
+	}
+	if before, err = withoutOtherContainers(before, sid); err != nil {
+		return false, err
+	}
+	if after, err = withoutOtherContainers(after, sid); err != nil {
+		return false, err
+	}
+	return sameSnapshot(before, after, container)
+}
+
+// withoutOtherContainers drops from sddl every entry whose SID is an app
+// container package SID (S-1-15-2-…) other than keep.
+func withoutOtherContainers(sddl, keep string) (string, error) {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return "", err
+	}
+	acl, _, err := sd.DACL()
+	if err != nil {
+		return "", err
+	}
+	list, err := entries(acl)
+	if err != nil {
+		return "", err
+	}
+	for _, a := range list {
+		if !strings.HasPrefix(a.sid, "S-1-15-2-") || a.sid == keep {
+			continue
+		}
+		other, err := windows.StringToSid(a.sid)
+		if err != nil {
+			return "", err
+		}
+		if sddl, err = withoutSID(sddl, other); err != nil {
+			return "", err
+		}
+	}
+	return sddl, nil
+}
+
 // removeAll removes the sandbox and checks nothing of it is left: no path
 // under the rig names the container, no access list differs from its
 // snapshot, the profile and the manifest are gone (KIT-S4).
@@ -598,7 +675,7 @@ func (r *rig) removeAll(t *testing.T, sid string) {
 		logRemovalACL(t, captured, captureErr)
 		t.Fatalf("remove: %v (%+v)", err, out)
 	}
-	if len(out.Changed) > 0 || !out.ProfileDeleted {
+	if len(r.ownChanges(t, captured, out.Changed)) > 0 || !out.ProfileDeleted {
 		logRemovalACL(t, captured, captureErr)
 		t.Fatalf("removal %+v", out)
 	}
@@ -702,7 +779,7 @@ func TestRemoveNestedGrants(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(removed.Changed) != 0 || !removed.ProfileDeleted {
+			if len(r.ownChanges(t, m, removed.Changed)) != 0 || !removed.ProfileDeleted {
 				logRemovalACL(t, m, nil)
 				t.Fatalf("removal left changes: %+v", removed)
 			}
@@ -728,8 +805,12 @@ func TestRemovalKeepsChildACLThroughProfileDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m, err := ReadManifest(r.manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
 	out, err := Remove(r.manifest, true)
-	if err != nil || len(out.Changed) != 0 || out.ProfileDeleted {
+	if err != nil || len(r.ownChanges(t, m, out.Changed)) != 0 || out.ProfileDeleted {
 		t.Fatalf("revocation: %+v %v", out, err)
 	}
 	revoked, err := snapshot(child)
@@ -1146,4 +1227,43 @@ func TestManifestRefusesMismatchedProfileSIDBeforeRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.removeAll(t, original.SID)
+}
+
+// TestAFileGrantIsAppliedCheckedAndRemoved: a grant may name one file, such
+// as a model a provider's engine reads by path (KIT-P7): Setup applies it to
+// the file alone, a launch that needs the file is prepared, a sibling the
+// grant does not name is refused, and removal restores the file's access
+// list.
+func TestAFileGrantIsAppliedCheckedAndRemoved(t *testing.T) {
+	r := newRig(t)
+	file := filepath.Join(r.engine, "a.txt")
+	before := captureACL(file)
+	if before.err != nil {
+		t.Fatal(before.err)
+	}
+	s, err := Begin(r.manifest, r.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Grant(Grant{Path: file, Access: ReadExecute}, Grant{Path: r.state, Access: Modify}); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	sid := s.SID()
+	l, err := Prepare(r.manifest, []Grant{{Path: file, Access: ReadExecute}})
+	if err != nil {
+		t.Fatalf("a launch needing the granted file: %v", err)
+	}
+	l.Close()
+	if _, err := Prepare(r.manifest, []Grant{{Path: filepath.Join(r.engine, "sub", "b.txt"), Access: ReadExecute}}); !errors.Is(err, ErrNotGranted) {
+		t.Fatalf("a sibling the grant does not name: %v", err)
+	}
+	r.removeAll(t, sid)
+	after := captureACL(file)
+	if after.err != nil || after.sddl != before.sddl {
+		t.Fatalf("the file's access list was not restored: %+v, before %+v", after, before)
+	}
 }

@@ -172,15 +172,6 @@ func check(what string, hr uintptr) error {
 	return nil
 }
 
-// codeOf is a failure's HRESULT, or 0.
-func codeOf(err error) uint32 {
-	var h *hresult
-	if errors.As(err, &h) {
-		return h.code
-	}
-	return 0
-}
-
 // proc calls an exported function that returns an HRESULT.
 //
 //go:uintptrescapes

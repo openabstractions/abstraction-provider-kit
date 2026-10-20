@@ -78,6 +78,47 @@ void oa_model_bytes_release(oa_model_bytes *mb);
 /* A short English name of a code. */
 const char *oa_model_bytes_error(int code);
 
+/* The handle primitives of the shared language runtime (idl/LANGUAGE.md
+ * DEF-A14; idl/EXCEPTIONS.md, class E2). A generated receiver takes them as
+ * the oa_handle_ops table: oa_handles_ops() answers this file's. */
+#ifndef OA_HANDLE_OPS_DEFINED
+#define OA_HANDLE_OPS_DEFINED
+// The handle primitives of the shared language runtime (idl/EXCEPTIONS.md,
+// class E2). A primitive answers 0 or one of these codes.
+#define OA_HANDLE_EHANDLE 1
+#define OA_HANDLE_EWRITABLE 2
+#define OA_HANDLE_ESIZE 3
+#define OA_HANDLE_EMAP 4
+#define OA_HANDLE_EDOCUMENT 5
+typedef struct oa_handle_view { const void *data; uint64_t length; void *private_[2]; } oa_handle_view;
+typedef struct oa_handle_ops {
+    int (*read_document)(int64_t handle, size_t limit, unsigned char *buf, size_t *n);
+    int (*no_inherit)(int64_t handle);
+    int (*map_readonly)(int64_t handle, const char *kind, uint64_t offset, uint64_t length, oa_handle_view *out);
+    void (*unmap)(oa_handle_view *view);
+    void (*close)(int64_t handle);
+} oa_handle_ops;
+#endif
+
+/* A handle value is canonical: on Windows its two low bits are clear (the
+ * kernel ignores them, so h|1..h|3 alias h), elsewhere it fits an int. Every
+ * primitive below treats any other value as naming no handle: no_inherit and
+ * map_readonly refuse it with OA_HANDLE_EHANDLE, and close and read_document
+ * close nothing for it. */
+/* Read until the stream ends, at most limit bytes, into buf; close handle in
+ * every case. OA_HANDLE_EDOCUMENT on an error or a longer stream. */
+int oa_handles_read_document(int64_t handle, size_t limit, unsigned char *buf, size_t *n);
+/* Keep handle from this process's children. */
+int oa_handles_no_inherit(int64_t handle);
+/* kind is "section" (Windows), "memfd" (Linux) or "file": check the object,
+ * refuse a writable or raisable one and a range past its size, and map
+ * offset..offset+length read-only. */
+int oa_handles_map_readonly(int64_t handle, const char *kind, uint64_t offset, uint64_t length, oa_handle_view *out);
+void oa_handles_unmap(oa_handle_view *view);
+void oa_handles_close(int64_t handle);
+/* This file's primitives as the table a generated receiver takes. */
+const oa_handle_ops *oa_handles_ops(void);
+
 #ifdef __cplusplus
 }
 #endif
@@ -106,6 +147,14 @@ const char *oa_model_bytes_error(int code);
 #define F_SEAL_WRITE 0x0008
 #endif
 #endif
+
+/* One read-only mapping: data is the first byte asked for, view and
+ * view_length what was mapped from the allocation boundary below it. */
+typedef struct oa_mb__view {
+    const void *data;
+    void *view;
+    uint64_t view_length;
+} oa_mb__view;
 
 const char *oa_model_bytes_error(int code) {
     switch (code) {
@@ -163,7 +212,7 @@ static int oa_mb__parse(const char *arg, oa_mb__uri *u) {
         const char *amp = strchr(p, '&'), *eq;
         const char *stop = amp ? amp : end;
         size_t key;
-        eq = memchr(p, '=', (size_t)(stop - p));
+        eq = (const char *)memchr(p, '=', (size_t)(stop - p));
         if (eq == NULL) return OA_MB_EURI;
         key = (size_t)(eq - p);
         eq++;
@@ -256,8 +305,12 @@ static int oa_mb__raisable(HANDLE h, DWORD access) {
     return 1;
 }
 
-static int oa_mb__open_handle(const oa_mb__uri *u, oa_model_bytes *mb) {
-    HANDLE h = (HANDLE)(uintptr_t)u->fd, mapping = NULL;
+/* oa_mb__map checks the object h names against memory (1: a sealed
+ * pagefile-backed section; 0: a file handle or file-backed section), refuses a
+ * writable or raisable one and a range past its size, and maps
+ * offset..offset+length read-only. */
+static int oa_mb__map(uint64_t fd, int memory, uint64_t offset, uint64_t length, oa_mb__view *out) {
+    HANDLE h = (HANDLE)(uintptr_t)fd, mapping = NULL;
     ACCESS_MASK granted = 0;
     uint64_t size, start;
     SYSTEM_INFO si;
@@ -276,32 +329,69 @@ static int oa_mb__open_handle(const oa_mb__uri *u, oa_model_bytes *mb) {
         if (!(granted & OA_MB_SECTION_MAP_READ) || !(granted & OA_MB_SECTION_QUERY)) return OA_MB_EHANDLE;
         if (query == NULL || query(h, 0 /* SectionBasicInformation */, &sb, sizeof sb, &got) < 0) return OA_MB_EHANDLE;
         /* kind=memory is a pagefile-backed section; any other is file-backed. */
-        if (u->memory == ((sb.AllocationAttributes & OA_MB_SEC_FILE) != 0)) return OA_MB_EHANDLE;
+        if (memory == ((sb.AllocationAttributes & OA_MB_SEC_FILE) != 0)) return OA_MB_EHANDLE;
         if (oa_mb__raisable(h, OA_MB_SECTION_MAP_WRITE) || oa_mb__raisable(h, WRITE_DAC)) return OA_MB_EWRITABLE;
         size = (uint64_t)sb.MaximumSize.QuadPart;
     } else {
         LARGE_INTEGER fs;
-        if (u->memory) return OA_MB_EHANDLE;
+        if (memory) return OA_MB_EHANDLE;
         if (granted & (FILE_WRITE_DATA | FILE_APPEND_DATA | WRITE_DAC | WRITE_OWNER | DELETE)) return OA_MB_EWRITABLE;
         if (!GetFileSizeEx(h, &fs)) return OA_MB_EHANDLE;
         size = (uint64_t)fs.QuadPart;
     }
-    if (u->offset + u->length > size) return OA_MB_ESIZE;
+    if (offset + length > size) return OA_MB_ESIZE;
     if (type == 2) {
         mapping = CreateFileMappingW(h, NULL, PAGE_READONLY, 0, 0, NULL);
         if (mapping == NULL) return OA_MB_EMAP;
     }
     GetSystemInfo(&si);
-    start = u->offset - u->offset % si.dwAllocationGranularity;
+    start = offset - offset % si.dwAllocationGranularity;
     view = MapViewOfFile(mapping ? mapping : h, FILE_MAP_READ, (DWORD)(start >> 32), (DWORD)start,
-                         (SIZE_T)(u->offset + u->length - start));
+                         (SIZE_T)(offset + length - start));
     if (mapping) CloseHandle(mapping);
     if (view == NULL) return OA_MB_EMAP;
-    mb->view_ = view;
-    mb->view_length_ = u->offset + u->length - start;
-    mb->data = (const uint8_t *)view + (u->offset - start);
-    mb->handle_ = (intptr_t)h;
+    out->view = view;
+    out->view_length = offset + length - start;
+    out->data = (const uint8_t *)view + (offset - start);
     return OA_MB_OK;
+}
+
+static void oa_mb__unmap(void *view, uint64_t view_length) {
+    (void)view_length;
+    UnmapViewOfFile(view);
+}
+
+static void oa_mb__close(intptr_t h) {
+    CloseHandle((HANDLE)h);
+}
+
+static int oa_mb__no_inherit(intptr_t h) {
+    return SetHandleInformation((HANDLE)h, HANDLE_FLAG_INHERIT, 0) ? 0 : OA_MB_EHANDLE;
+}
+
+/* oa_mb__read reads up to n bytes of h into buf: the count, 0 at the
+ * stream's end, -1 on an error. */
+static long long oa_mb__read(intptr_t h, unsigned char *buf, size_t n) {
+    DWORD got = 0;
+    if (n > 0x40000000) n = 0x40000000;
+    if (!ReadFile((HANDLE)h, buf, (DWORD)n, &got, NULL)) {
+        return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+    }
+    return (long long)got;
+}
+
+/* oa_mb__canonical reports whether h is a value this process can hold a
+ * handle by. The kernel ignores a HANDLE value's two low bits, so h, h|1, h|2
+ * and h|3 name one handle: only the value with both clear is taken, and a
+ * document naming one handle by two values cannot have it closed twice. */
+static int oa_mb__canonical(int64_t h) {
+    return h >= 0 && (h & 3) == 0;
+}
+
+static int oa_mb__kind(const char *kind) {
+    if (strcmp(kind, "section") == 0) return 1;
+    if (strcmp(kind, "file") == 0) return 0;
+    return -1; /* memfd names a Linux object */
 }
 
 static int oa_mb__open_path(const char *path, oa_model_bytes *mb) {
@@ -344,19 +434,19 @@ void oa_model_bytes_release(oa_model_bytes *mb) {
 
 #else /* POSIX */
 
-static int oa_mb__open_handle(const oa_mb__uri *u, oa_model_bytes *mb) {
-    int fd = (int)u->fd, flags;
+static int oa_mb__map(uint64_t ufd, int memory, uint64_t offset, uint64_t length, oa_mb__view *out) {
+    int fd = (int)ufd, flags;
     struct stat st;
     long page = sysconf(_SC_PAGESIZE);
     uint64_t start;
     void *view;
-    if (u->fd > 0x7fffffff || fstat(fd, &st) != 0) return OA_MB_EHANDLE;
+    if (ufd > 0x7fffffff || fstat(fd, &st) != 0) return OA_MB_EHANDLE;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     if (!S_ISREG(st.st_mode)) return OA_MB_EHANDLE;
     flags = fcntl(fd, F_GETFL);
     if (flags < 0) return OA_MB_EHANDLE;
     if ((flags & O_ACCMODE) != O_RDONLY) return OA_MB_EWRITABLE;
-    if (u->memory) {
+    if (memory) {
 #if defined(__linux__) && defined(F_GET_SEALS)
         char link[64], target[16];
         ssize_t got;
@@ -371,15 +461,49 @@ static int oa_mb__open_handle(const oa_mb__uri *u, oa_model_bytes *mb) {
         return OA_MB_EHANDLE; /* no sealed memory object here */
 #endif
     }
-    if (u->offset + u->length > (uint64_t)st.st_size) return OA_MB_ESIZE;
-    start = u->offset - u->offset % (uint64_t)page;
-    view = mmap(NULL, (size_t)(u->offset + u->length - start), PROT_READ, MAP_SHARED, fd, (off_t)start);
+    if (offset + length > (uint64_t)st.st_size) return OA_MB_ESIZE;
+    start = offset - offset % (uint64_t)page;
+    view = mmap(NULL, (size_t)(offset + length - start), PROT_READ, MAP_SHARED, fd, (off_t)start);
     if (view == MAP_FAILED) return OA_MB_EMAP;
-    mb->view_ = view;
-    mb->view_length_ = u->offset + u->length - start;
-    mb->data = (const uint8_t *)view + (u->offset - start);
-    mb->handle_ = fd;
+    out->view = view;
+    out->view_length = offset + length - start;
+    out->data = (const uint8_t *)view + (offset - start);
     return OA_MB_OK;
+}
+
+static void oa_mb__unmap(void *view, uint64_t view_length) {
+    munmap(view, (size_t)view_length);
+}
+
+static void oa_mb__close(intptr_t h) {
+    close((int)h);
+}
+
+static int oa_mb__no_inherit(intptr_t h) {
+    if (h < 0 || h > 0x7fffffff) return OA_MB_EHANDLE;
+    return fcntl((int)h, F_SETFD, FD_CLOEXEC) == 0 ? 0 : OA_MB_EHANDLE;
+}
+
+static long long oa_mb__read(intptr_t h, unsigned char *buf, size_t n) {
+    ssize_t got;
+    if (h < 0 || h > 0x7fffffff) return -1;
+    do {
+        got = read((int)h, buf, n);
+    } while (got < 0 && errno == EINTR);
+    return (long long)got;
+}
+
+/* oa_mb__canonical reports whether h is a descriptor value: the kernel
+ * reads a descriptor as an int, so a larger value would name the descriptor
+ * its low bits spell. */
+static int oa_mb__canonical(int64_t h) {
+    return h >= 0 && h <= 0x7fffffff;
+}
+
+static int oa_mb__kind(const char *kind) {
+    if (strcmp(kind, "memfd") == 0) return 1;
+    if (strcmp(kind, "file") == 0) return 0;
+    return -1; /* section names a Windows object */
 }
 
 static int oa_mb__open_path(const char *path, oa_model_bytes *mb) {
@@ -412,6 +536,88 @@ void oa_model_bytes_release(oa_model_bytes *mb) {
 }
 
 #endif
+
+static int oa_mb__open_handle(const oa_mb__uri *u, oa_model_bytes *mb) {
+    oa_mb__view v;
+    int rc = oa_mb__map(u->fd, u->memory, u->offset, u->length, &v);
+    if (rc != OA_MB_OK) return rc;
+    mb->view_ = v.view;
+    mb->view_length_ = v.view_length;
+    mb->data = v.data;
+    mb->handle_ = (intptr_t)u->fd;
+    return OA_MB_OK;
+}
+
+static int oa_handles__code(int rc) {
+    switch (rc) {
+    case OA_MB_OK: return 0;
+    case OA_MB_EWRITABLE: return OA_HANDLE_EWRITABLE;
+    case OA_MB_ESIZE: return OA_HANDLE_ESIZE;
+    case OA_MB_EMAP: return OA_HANDLE_EMAP;
+    }
+    return OA_HANDLE_EHANDLE;
+}
+
+int oa_handles_read_document(int64_t handle, size_t limit, unsigned char *buf, size_t *n) {
+    size_t total = 0;
+    unsigned char extra;
+    int rc = 0;
+    if (n != NULL) *n = 0;
+    if (!oa_mb__canonical(handle)) return OA_HANDLE_EDOCUMENT; /* names no handle to close */
+    if (buf == NULL || n == NULL) {
+        oa_mb__close((intptr_t)handle);
+        return OA_HANDLE_EDOCUMENT;
+    }
+    for (;;) {
+        long long got = total < limit ? oa_mb__read((intptr_t)handle, buf + total, limit - total)
+                                      : oa_mb__read((intptr_t)handle, &extra, 1);
+        if (got < 0 || (got > 0 && total >= limit)) {
+            rc = OA_HANDLE_EDOCUMENT; /* an error, or a stream longer than limit */
+            break;
+        }
+        if (got == 0) break;
+        total += (size_t)got;
+    }
+    oa_mb__close((intptr_t)handle);
+    *n = rc == 0 ? total : 0;
+    return rc;
+}
+
+int oa_handles_no_inherit(int64_t handle) {
+    return !oa_mb__canonical(handle) ? OA_HANDLE_EHANDLE : oa_handles__code(oa_mb__no_inherit((intptr_t)handle));
+}
+
+int oa_handles_map_readonly(int64_t handle, const char *kind, uint64_t offset, uint64_t length, oa_handle_view *out) {
+    oa_mb__view v;
+    int memory, rc;
+    if (out == NULL) return OA_HANDLE_EMAP;
+    memset(out, 0, sizeof *out);
+    if (!oa_mb__canonical(handle) || kind == NULL || (memory = oa_mb__kind(kind)) < 0) return OA_HANDLE_EHANDLE;
+    if (length == 0 || offset > UINT64_MAX - length) return OA_HANDLE_ESIZE;
+    rc = oa_mb__map((uint64_t)handle, memory, offset, length, &v);
+    if (rc != OA_MB_OK) return oa_handles__code(rc);
+    out->data = v.data;
+    out->length = length;
+    out->private_[0] = v.view;
+    out->private_[1] = (void *)(uintptr_t)v.view_length;
+    return 0;
+}
+
+void oa_handles_unmap(oa_handle_view *view) {
+    if (view == NULL || view->private_[0] == NULL) return;
+    oa_mb__unmap(view->private_[0], (uint64_t)(uintptr_t)view->private_[1]);
+    memset(view, 0, sizeof *view);
+}
+
+void oa_handles_close(int64_t handle) {
+    if (oa_mb__canonical(handle)) oa_mb__close((intptr_t)handle);
+}
+
+const oa_handle_ops *oa_handles_ops(void) {
+    static const oa_handle_ops ops = {oa_handles_read_document, oa_handles_no_inherit, oa_handles_map_readonly,
+                                      oa_handles_unmap, oa_handles_close};
+    return &ops;
+}
 
 int oa_model_bytes_open(const char *arg, oa_model_bytes *out) {
     oa_mb__uri u;

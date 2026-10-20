@@ -48,6 +48,7 @@ func TestNewImageComposesDesignatedImageAndVerifiedContent(t *testing.T) {
 		endpoint = filepath.Join(privatetest.Dir(t), "provider.sock")
 	}
 	var admits atomic.Int64
+	useTestLeaf(t, endpoint)
 	provider, err := NewImage(ImageConfig{Endpoint: endpoint, RuntimePrograms: []string{exe}, Host: host, Engine: exampleImageEngine{}, StoreRoot: privatetest.Dir(t), RecordPath: filepath.Join(privatetest.Dir(t), "uploads.json"),
 		Admit: func(context.Context, *router.Host, string) (string, bool) { admits.Add(1); return "", true }})
 	if err != nil {
@@ -113,6 +114,7 @@ func TestNewImageJournalsDesignatedClaim(t *testing.T) {
 		endpoint = fmt.Sprintf(`\\.\pipe\providerhost-audit-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	}
 	recordPath := filepath.Join(privatetest.Dir(t), "uploads.json")
+	useTestLeaf(t, endpoint)
 	provider, err := NewImage(ImageConfig{Endpoint: endpoint, RuntimePrograms: []string{exe}, Host: host, Engine: exampleImageEngine{}, StoreRoot: privatetest.Dir(t), RecordPath: recordPath})
 	if err != nil {
 		t.Fatal(err)
@@ -178,6 +180,7 @@ func TestNewImageRefusesUndesignatedRuntimeBeforeAdmit(t *testing.T) {
 		endpoint = filepath.Join(privatetest.Dir(t), "provider.sock")
 	}
 	var admits atomic.Int64
+	useTestLeaf(t, endpoint)
 	provider, err := NewImage(ImageConfig{Endpoint: endpoint, RuntimePrograms: []string{filepath.Join(privatetest.Dir(t), "different-runtime")}, Host: host, Engine: exampleImageEngine{}, StoreRoot: privatetest.Dir(t), RecordPath: filepath.Join(privatetest.Dir(t), "uploads.json"),
 		Admit: func(context.Context, *router.Host, string) (string, bool) { admits.Add(1); return "", true }})
 	if err != nil {

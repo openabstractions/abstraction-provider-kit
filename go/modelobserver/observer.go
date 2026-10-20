@@ -88,6 +88,8 @@ func inspect(ctx context.Context, base string) (listener, error) {
 // Cached negative router readings are reused only within maxAge and keep their
 // original timestamp. An Up reading has no process provenance and requires a
 // fresh listing; it cannot establish that this observed program responded.
+// ctx, the caller's, bounds the whole observation: a host that has not
+// answered when it ends is left out.
 func Observe(ctx context.Context, candidates []*router.Host, snapshot func() ([]router.HostState, time.Time), maxAge time.Duration) ([]Reading, time.Time) {
 	self, err := identity.Self()
 	if err != nil {
@@ -101,8 +103,6 @@ func Observe(ctx context.Context, candidates []*router.Host, snapshot func() ([]
 }
 
 func observeForPlatform(ctx context.Context, candidates []*router.Host, snapshot func() ([]router.HostState, time.Time), maxAge time.Duration, account string, inspect func(context.Context, string) (listener, error), client func(string, identity.Process) (*http.Client, error), goos string, fallback *http.Client) ([]Reading, time.Time) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
 	observed := time.Now()
 	if ctx.Err() != nil || account == "" || inspect == nil || client == nil {
 		return nil, observed

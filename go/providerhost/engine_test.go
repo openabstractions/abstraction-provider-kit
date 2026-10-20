@@ -121,6 +121,7 @@ func TestNativeRelayReachesManagedEngineProfiles(t *testing.T) {
 	}
 	endpoint := testEndpoint(t, "engine")
 	transcriber := &leafTranscriber{}
+	useTestLeaf(t, endpoint)
 	leaf, err := NewEngine(EngineConfig{Endpoint: endpoint, RuntimePrograms: []string{exe}, Host: engineHost(router.ProfileTranscription, router.ProfileSpeech),
 		Profiles: []string{router.ProfileTranscription, router.ProfileSpeech}, TranscriptionEngine: transcriber, SpeechEngine: leafSpeaker{},
 		StoreRoot: privatetest.Dir(t), RecordPath: filepath.Join(privatetest.Dir(t), "uploads.json")})

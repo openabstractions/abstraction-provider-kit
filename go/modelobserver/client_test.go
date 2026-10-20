@@ -3,6 +3,7 @@ package modelobserver
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,20 @@ import (
 type verifiedFixtureTransport func(*http.Request) (*http.Response, error)
 
 func (f verifiedFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type verifiedFixtureBody struct {
+	reads, closes int
+}
+
+func (b *verifiedFixtureBody) Read([]byte) (int, error) {
+	b.reads++
+	return 0, io.EOF
+}
+
+func (b *verifiedFixtureBody) Close() error {
+	b.closes++
+	return nil
+}
 
 func TestVerifiedClientPreservesProofAndTransportCauses(t *testing.T) {
 	program := filepath.Join(t.TempDir(), "engine.exe")
@@ -95,16 +110,26 @@ func TestVerifiedClientKeepsWrappedCancellationDistinctFromProofFailure(t *testi
 						if boundary == "client" {
 							return nil, wrapped
 						}
-						return &http.Client{Transport: verifiedFixtureTransport(func(*http.Request) (*http.Response, error) { sent++; return nil, wrapped })}, nil
+						return &http.Client{Transport: verifiedFixtureTransport(func(request *http.Request) (*http.Response, error) {
+							sent++
+							return nil, errors.Join(wrapped, request.Body.Close())
+						})}, nil
 					},
 				}
-				request, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:1", nil)
-				_, err := transport.RoundTrip(request)
+				body := &verifiedFixtureBody{}
+				request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:1", body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = transport.RoundTrip(request)
 				if !errors.Is(err, enginehttp.ErrEnginePeer) || !errors.Is(err, cause) || errors.Is(err, identity.ErrNotProven) {
 					t.Fatalf("wrapped cancellation became engine proof failure: %v", err)
 				}
 				if boundary != "roundtrip" && sent != 0 {
 					t.Fatal("cancelled preflight reached HTTP transport")
+				}
+				if body.reads != 0 || body.closes != 1 {
+					t.Fatalf("request body read %d times and closed %d times", body.reads, body.closes)
 				}
 			})
 		}

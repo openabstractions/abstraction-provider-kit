@@ -115,6 +115,15 @@ func TestUnixClientReachesTheEngineItBound(t *testing.T) {
 	}
 }
 
+func TestUnixClientFirstWriteCheck(t *testing.T) {
+	path, engine, marker := unixEngine(t)
+	client, err := NewUnixClient(path, sameProcess(engine))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLocalFirstWrite(t, client, "http://"+UnixHost+"/health", marker)
+}
+
 // INF-EL2: a different process listening on the engine's socket path is
 // refused by its process id before any byte of the request is sent.
 func TestUnixClientRefusesAnotherServerOnThePath(t *testing.T) {

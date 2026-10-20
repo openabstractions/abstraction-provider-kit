@@ -52,6 +52,7 @@ func TestNewImageForwardsDeclaredExtensionFields(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		endpoint = fmt.Sprintf(`\\.\pipe\providerhost-fields-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	}
+	useTestLeaf(t, endpoint)
 	provider, err := NewImage(ImageConfig{Endpoint: endpoint, RuntimePrograms: []string{exe}, Host: host, HTTP: engine.Client(),
 		StoreRoot: privatetest.Dir(t), RecordPath: filepath.Join(privatetest.Dir(t), "uploads.json"),
 		ImageFields: func(values map[string]string) (map[string]any, string) {

@@ -1,7 +1,7 @@
 // Package engineproc starts and supervises one engine process a provider
 // owns: a Windows job with kill-on-close and a per-process memory limit, a
 // clean environment the caller built, the engine's output read for its
-// device-lost line and kept in a bounded log, one exit record per end, and a
+// device-lost line and written as the provider's records, one exit record per end, and a
 // holder.Owned for the resource kit's holder (CONTRACT.md KIT-P1..KIT-P6).
 package engineproc
 
@@ -12,14 +12,17 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-provider-kit/go/enginehttp"
 )
 
-// StopWithin bounds how long a stop waits for an engine's tree to be
-// confirmed gone.
+// StopWithin is the one bound of an engine's stop: how long it waits for the
+// tree to exit after asking before it ends the tree, and how long it waits
+// for the tree's end to be confirmed. A stop serves an unload, a yield or the
+// provider's exit, none of which carries a caller deadline.
 const StopWithin = 20 * time.Second
 
 // DeviceLostConfirm bounds how long an engine that printed a device-lost
@@ -33,13 +36,21 @@ const (
 // readyPoll is how often an engine's readiness is asked while it loads.
 const readyPoll = 250 * time.Millisecond
 
-// A Process is one running engine owned by a provider. On Windows Exited is
-// closed only after its contained process tree is confirmed gone. Other
-// platforms retain the direct-child lifecycle.
+var errExitedBeforeReady = errors.New("the engine exited before it was ready")
+
+// A Process is one running engine owned by a provider. Exited is closed only
+// after its contained Windows tree or its direct child is confirmed gone.
 type Process struct {
 	id        int
 	exited    chan struct{}
 	stopOwned func(time.Duration)
+	// directWaitFailed signals a terminal failure to confirm the direct
+	// child's exit. It leaves exited open and is nil for a Windows job.
+	// directWaitMu orders a direct-child observation with requests to signal.
+	directWaitFailed chan struct{}
+	directWaitErr    error
+	directWaitMu     sync.Mutex
+	directExitSeen   bool
 	// contains answers whether a process is in this engine's contained
 	// tree; the Windows job sets it. Without it no socket counts as the
 	// engine's, and a socket check refuses.
@@ -47,7 +58,18 @@ type Process struct {
 	// lend duplicates a handle into the running engine (KIT-S6); nil where
 	// the platform supervises no job.
 	lend func(h uintptr, access uint32, pid int) (uintptr, error)
+	// denied is an engine the kernel refuses every network socket
+	// (KIT-P7): started in an AppContainer on Windows, in its own network
+	// namespace on Linux or under a sandbox profile denying network* on
+	// macOS.
+	denied bool
 }
+
+// NetworkDenied reports whether the kernel refuses this engine every
+// network socket (KIT-P7). A provider samples the socket rule only for an
+// engine it reports false for, and records why that engine runs without
+// the deny.
+func (p *Process) NetworkDenied() bool { return p != nil && p.denied }
 
 // fileReadAccess is what a lent file's handle may do in the engine:
 // FILE_GENERIC_READ, read its bytes and attributes and wait on it.
@@ -114,6 +136,30 @@ func (p *Process) Gone() bool {
 	}
 }
 
+func (p *Process) directChildWaitError() error {
+	select {
+	case <-p.directWaitFailed:
+		return p.directWaitErr
+	default:
+		return nil
+	}
+}
+
+func (p *Process) directChildReadinessError() error {
+	if p.directWaitFailed == nil {
+		return nil
+	}
+	p.directWaitMu.Lock()
+	defer p.directWaitMu.Unlock()
+	if err := p.directChildWaitError(); err != nil {
+		return err
+	}
+	if p.directExitSeen {
+		return errExitedBeforeReady
+	}
+	return nil
+}
+
 // Contains answers whether a process is in this engine's contained tree;
 // nil outside a supervised job.
 func (p *Process) Contains() identity.TreeContains { return p.contains }
@@ -129,7 +175,12 @@ func (p *Process) Verify(server identity.Process) (bool, error) {
 	if p.contains != nil {
 		return p.contains(server.PID, server.StartTime)
 	}
-	return server.PID == p.id, nil
+	p.directWaitMu.Lock()
+	defer p.directWaitMu.Unlock()
+	if err := p.directChildWaitError(); err != nil {
+		return false, err
+	}
+	return !p.directExitSeen && server.PID == p.id, nil
 }
 
 // Stop ends only the engine this provider started. The platform
@@ -146,15 +197,20 @@ func (p *Process) Stop(within time.Duration) {
 // environment, where its output goes and its job's per-process memory
 // limit. Dir is the working folder, empty for the program's own folder.
 // Stdin and Stdout, when set, are the child's ends of an engine's protocol
-// pipes; the caller closes its copies once the start returns. Output then
-// receives the engine's stderr alone.
+// pipes; the caller closes its copies once the start returns. Output and
+// Log then receive the engine's stderr alone.
 type Spec struct {
 	Program       string
 	Args, Env     []string
 	Dir           string
 	Stdin, Stdout *os.File
 	Output        io.Writer
-	MemoryLimit   uint64
+	// Log, when set, makes each line the engine writes one record of the
+	// provider (KIT-P2) and keeps the tail its exit record carries. The
+	// engine's stdout and stderr then each have their own pipe, and Output,
+	// when also set, receives every byte the engine writes.
+	Log         *Log
+	MemoryLimit uint64
 	// Inherit forwards additional Windows handles to supervision.Options.Inherit
 	// under FAC-P1: the caller selects, holds and marks each handle inheritable,
 	// retains ownership, and may close it after Start. The child receives only
@@ -169,9 +225,22 @@ type Spec struct {
 	// Container, when set, is the SID of the AppContainer the engine starts
 	// in, from a sandbox.Launch its caller prepared (KIT-S3). The start
 	// fails rather than run the engine uncontained, and a platform without
-	// AppContainers refuses it.
+	// AppContainers refuses it. The container is the engine's network deny
+	// on Windows (KIT-P7).
 	Container string
+	// DenyNetwork starts the engine where the kernel refuses it every
+	// network socket, AF_UNIX path sockets and inherited handles excepted
+	// (KIT-P7): on Linux in its own user and network namespace, on macOS
+	// under a sandbox profile denying network*. On Windows the deny is the
+	// AppContainer, and DenyNetwork without Container is refused. A kernel
+	// that refuses the deny fails the start with ErrNetworkDeny; the engine
+	// never starts without it instead.
+	DenyNetwork bool
 }
+
+// ErrNetworkDeny is a start whose network deny the platform refused or
+// does not have (KIT-P7).
+var ErrNetworkDeny = errors.New("engineproc: the kernel did not deny the engine the network")
 
 // ErrEnvironment is a start whose environment is empty: an engine never
 // inherits the provider's (KIT-P1).
@@ -203,12 +272,20 @@ func waitReadinessAt(ctx context.Context, p *Process, budget time.Duration, read
 	for {
 		select {
 		case <-p.exited:
-			return fmt.Errorf("the engine exited before it was ready")
+			return errExitedBeforeReady
+		case <-p.directWaitFailed:
+			return p.directWaitErr
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
 		}
+		if waitErr := p.directChildReadinessError(); waitErr != nil {
+			return waitErr
+		}
 		healthy, err := ready(ctx)
+		if waitErr := p.directChildReadinessError(); waitErr != nil {
+			return waitErr
+		}
 		if end := run.Note(err); end != nil {
 			return end
 		}
@@ -235,7 +312,10 @@ func waitReadinessAt(ctx context.Context, p *Process, budget time.Duration, read
 		case <-timer.C:
 		case <-p.exited:
 			timer.Stop()
-			return fmt.Errorf("the engine exited before it was ready")
+			return errExitedBeforeReady
+		case <-p.directWaitFailed:
+			timer.Stop()
+			return p.directWaitErr
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()

@@ -33,6 +33,13 @@ type verifiedTransport struct {
 }
 
 func (t *verifiedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	delegated := false
+	defer func() {
+		if !delegated && request.Body != nil {
+			// unchecked: the proof refusal is the error returned to the caller
+			_ = request.Body.Close()
+		}
+	}()
 	if t.failure != nil || t.account == "" || t.expected == nil || request.URL == nil || request.URL.User != nil {
 		return nil, enginehttp.ErrEnginePeer
 	}
@@ -64,6 +71,7 @@ func (t *verifiedTransport) RoundTrip(request *http.Request) (*http.Response, er
 	if client == nil || client.Transport == nil {
 		return nil, enginehttp.ErrEnginePeer
 	}
+	delegated = true
 	response, err := client.Transport.RoundTrip(request)
 	return response, engineProofCause(err)
 }

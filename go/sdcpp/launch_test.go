@@ -53,6 +53,63 @@ func TestArgsBuildNamesLoopbackPortAndPinnedPaths(t *testing.T) {
 	}
 }
 
+// OA's sd-server (ENGINE-E7, point D): the command line names its inherited
+// endpoint as --listen-ip, in canonical decimal, and no port.
+func TestArgsBuildNamesTheInheritedEndpointAlone(t *testing.T) {
+	a := pinnedArgs()
+	a.ListenPort, a.Endpoint = 0, "oa-endpoint:1234"
+	args, err := a.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(args[:2], []string{"--listen-ip", "oa-endpoint:1234"}) || slices.Contains(args, "--listen-port") {
+		t.Fatalf("args = %q", args)
+	}
+	for _, endpoint := range []string{"oa-endpoint:", "oa-endpoint:01", "oa-endpoint:-1", "oa-endpoint:1 2", "127.0.0.1", "oa-endpoint:x"} {
+		a := pinnedArgs()
+		a.ListenPort, a.Endpoint = 0, endpoint
+		if _, err := a.Build(); !errors.Is(err, ErrArgument) {
+			t.Fatalf("endpoint %q built: %v", endpoint, err)
+		}
+	}
+	a = pinnedArgs()
+	a.Endpoint = "oa-endpoint:7"
+	if _, err := a.Build(); !errors.Is(err, ErrArgument) {
+		t.Fatalf("an endpoint with a port built: %v", err)
+	}
+}
+
+// OA's sd-server takes the LTX upscaler by file under the name requests
+// use, never with the folder (ruling 2026-11-28, amendment "the upscaler
+// folder").
+func TestArgsBuildNamesTheUpscalerFile(t *testing.T) {
+	a := Args{Endpoint: "oa-endpoint:3", DiffusionModel: absPath("t.gguf"), LLM: absPath("g.gguf"), VAE: absPath("v.safetensors"),
+		AudioVAE: absPath("a.safetensors"), HiresUpscalerFile: absPath("up-1.0.safetensors"), HiresUpscalerName: "up-1.0"}
+	args, err := a.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := slices.Index(args, "--hires-upscaler-file")
+	if at < 0 || args[at+1] != "up-1.0="+a.HiresUpscalerFile || slices.Contains(args, "--hires-upscalers-dir") {
+		t.Fatalf("args = %q", args)
+	}
+	for _, bad := range []func(*Args){
+		func(a *Args) { a.HiresUpscalersDir = testRoot },
+		func(a *Args) { a.HiresUpscalerName = "" },
+		func(a *Args) { a.HiresUpscalerName = "up=1" },
+		func(a *Args) { a.HiresUpscalerFile = "relative.safetensors" },
+	} {
+		b := a
+		bad(&b)
+		if _, err := b.Build(); !errors.Is(err, ErrArgument) {
+			t.Fatalf("%+v built: %v", b, err)
+		}
+	}
+	if _, err := ParseArgs([]string{"--hires-upscaler-file", "x=y"}); err == nil {
+		t.Fatal("a person passed --hires-upscaler-file")
+	}
+}
+
 // Condition 4: every forbidden option is refused by name, alone or with an
 // inline value, by CheckFlag and by ParseArgs before anything else.
 func TestForbiddenOptionsAreRefusedByName(t *testing.T) {

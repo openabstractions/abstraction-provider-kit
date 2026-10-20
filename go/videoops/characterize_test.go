@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	inference "github.com/openabstractions/abstraction-inference/go"
@@ -342,6 +344,52 @@ func TestCharacterizeCompletedObservation(t *testing.T) {
 	if table.Params(op).InitImage != nil {
 		t.Fatal("an ended op keeps its first frame")
 	}
+}
+
+func TestVideoRetentionParksWithoutOperationsAndWakesAtTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		table := idleTable(t, defaultBounds(), nil)
+		var clockReads atomic.Int64
+		table.opts.Now = func() time.Time {
+			clockReads.Add(1)
+			return time.Now()
+		}
+		table.Serve(boundKind{bounds: defaultBounds()})
+		defer table.Close()
+		synctest.Wait()
+		first := clockReads.Load()
+		const formerSweeps = 2 * time.Minute
+		time.Sleep(formerSweeps)
+		synctest.Wait()
+		if got := clockReads.Load(); got != first {
+			t.Fatalf("idle table read its clock %d more times", got-first)
+		}
+
+		op := &Op{id: "video-finished", program: "app", requestID: "finished"}
+		key := op.program + "\x00" + op.requestID
+		table.mu.Lock()
+		table.ops[op.id] = op
+		table.byRequest[key] = op.id
+		table.mu.Unlock()
+		table.Finish(op, wire.VideoStateCompleted, "", nil)
+		synctest.Wait()
+		const finalStep = time.Second
+		time.Sleep(table.opts.Retention - finalStep)
+		table.mu.Lock()
+		kept := table.ops[op.id] != nil && table.byRequest[key] == op.id
+		table.mu.Unlock()
+		if !kept {
+			t.Fatal("completed operation retired before its retention deadline")
+		}
+		time.Sleep(finalStep)
+		synctest.Wait()
+		table.mu.Lock()
+		ended := table.ops[op.id] == nil && table.byRequest[key] == ""
+		table.mu.Unlock()
+		if !ended {
+			t.Fatal("retention did not retire the completed operation")
+		}
+	})
 }
 
 func TestCharacterizeQueueFull(t *testing.T) {

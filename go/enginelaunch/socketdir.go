@@ -45,6 +45,13 @@ var ErrSocketTransport = errors.New("enginelaunch: engine socket transport unrea
 // (INF-EL2).
 var ErrNetworkSocket = errors.New("enginelaunch: engine holds a network socket")
 
+// ErrSocketsUnread is a socket check that read nothing: no supervised
+// process tree, or owner tables this platform cannot read. It also wraps
+// ErrNetworkSocket. For an engine the kernel denies the network
+// (engineproc.Process.NetworkDenied) it is a diagnostic; for any other
+// engine it refuses as ErrNetworkSocket does.
+var ErrSocketsUnread = errors.New("enginelaunch: the engine's sockets could not be read")
+
 // A SocketDir is one engine launch's private directory and the socket path
 // in it the engine is told to listen on (INF-EL2). Only this account and
 // SYSTEM can open the directory on Windows; elsewhere its mode is 0700.
@@ -97,7 +104,21 @@ func socketPath(parent, name string) (string, error) {
 // a link (ErrSocketRoot). The launch directory's name is random and its
 // creation refuses an existing path, so no earlier file, socket or link can
 // stand where the engine binds.
-func NewSocketDir(parent string) (*SocketDir, error) {
+func NewSocketDir(parent string) (*SocketDir, error) { return newSocketDir(parent, "") }
+
+// NewSocketDirAdmitting is NewSocketDir for an engine that runs in the
+// AppContainer container (KIT-P7): the launch directory also admits that
+// container to bind its socket there (privatedir.MakeAdmitting). The root
+// stays private to this account; Windows lets the container pass through
+// it without access, as it passes through any folder.
+func NewSocketDirAdmitting(parent, container string) (*SocketDir, error) {
+	if container == "" {
+		return nil, fmt.Errorf("%w: no container to admit", ErrSocketPath)
+	}
+	return newSocketDir(parent, container)
+}
+
+func newSocketDir(parent, container string) (*SocketDir, error) {
 	var raw [launchDirBytes]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return nil, fmt.Errorf("enginelaunch: launch directory name: %w", err)
@@ -110,7 +131,11 @@ func NewSocketDir(parent string) (*SocketDir, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(socket)
-	if err := privatedir.Make(dir); err != nil {
+	create := privatedir.Make
+	if container != "" {
+		create = func(dir string) error { return privatedir.MakeAdmitting(dir, container) }
+	}
+	if err := create(dir); err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return nil, fmt.Errorf("%w: %s already exists", ErrSocketPath, dir)
 		}
@@ -145,8 +170,8 @@ func (d *SocketDir) Remove() error {
 // without cleaning up left under parent: each that no provider holds and
 // whose socket answers no dial, or that holds no socket. A directory a
 // provider holds, its engine starting or running, stays, and so does one
-// whose socket still answers. It returns one error per directory it could
-// not remove; a missing parent is no error.
+// whose socket still answers. An uncertain lock check keeps the directory and
+// reports the cause. It also reports removal errors; a missing parent is no error.
 func SweepSocketDirs(parent string) []error {
 	entries, err := os.ReadDir(parent)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -165,7 +190,12 @@ func SweepSocketDirs(parent string) []error {
 			continue
 		}
 		dir := filepath.Join(parent, name)
-		if held(dir) {
+		locked, err := held(dir)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("enginelaunch: check launch directory lock at %s: %w", dir, err))
+			continue
+		}
+		if locked {
 			continue
 		}
 		if answers(filepath.Join(dir, SocketName)) {
@@ -219,14 +249,14 @@ func CheckEngineSockets(listeners, all func() ([]identity.Socket, error), contai
 // by the client (providerhost/enginehttp, identity ID-T8).
 func CheckSocketOnly(sockets func() ([]identity.Socket, error), contains identity.TreeContains) error {
 	if contains == nil {
-		return fmt.Errorf("%w: no process tree to check", ErrNetworkSocket)
+		return fmt.Errorf("%w: %w: no process tree to check", ErrNetworkSocket, ErrSocketsUnread)
 	}
 	if sockets == nil {
 		sockets = identity.AllSockets
 	}
 	owned, err := sockets()
 	if err != nil {
-		return fmt.Errorf("%w: owner tables: %v", ErrNetworkSocket, err)
+		return fmt.Errorf("%w: %w: owner tables: %v", ErrNetworkSocket, ErrSocketsUnread, err)
 	}
 	member := identity.OwnedByTree(contains)
 	seen := map[int]bool{}

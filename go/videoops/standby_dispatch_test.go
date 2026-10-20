@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	wire "github.com/openabstractions/abstraction-inference/go/abstraction/inference/api"
 	"github.com/openabstractions/abstraction-resource/go/gpufault"
@@ -18,11 +17,9 @@ type runCounter struct {
 func (k runCounter) Run(context.Context, *Op) { k.runs.Add(1) }
 
 // RES-G5: standby that begins after admission, while the job holds its
-// wake lease, ends the video before the first dispatch.
+// wake lease, holds the video before the first dispatch until its caller
+// cancels, and the video ends gpu:standby.
 func TestStandbyAfterAdmitSendsNoRun(t *testing.T) {
-	old := GPUWaitBound
-	GPUWaitBound = 300 * time.Millisecond
-	t.Cleanup(func() { GPUWaitBound = old })
 	var guard *gpufault.Guard
 	var released, reports atomic.Int32
 	guard, err := gpufault.New(gpufault.Options{
@@ -42,7 +39,11 @@ func TestStandbyAfterAdmitSendsNoRun(t *testing.T) {
 	table.kind = runCounter{boundKind: boundKind{bounds: defaultBounds()}, runs: runs}
 	table.opts.GPU = guard
 	op := &Op{id: "v1", state: wire.VideoStateQueued, cancel: make(chan struct{})}
-	table.run(op)
+	ran := make(chan struct{})
+	go func() { table.run(op); close(ran) }()
+	waitQueuedForGPU(t, table, op)
+	close(op.cancel)
+	<-ran
 	if runs.Load() != 0 {
 		t.Fatal("the kind ran in standby")
 	}

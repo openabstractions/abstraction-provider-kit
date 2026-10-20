@@ -23,8 +23,14 @@ var ErrForbiddenFlag = errors.New("sd.cpp: option forbidden by the master-843 vi
 // (condition 3).
 var ErrArgument = errors.New("sd.cpp: sd-server argument outside the reviewed list")
 
-// Loopback is the only address sd-server is told to listen on.
+// Loopback is the only address the publisher's sd-server is told to listen
+// on.
 const Loopback = "127.0.0.1"
+
+// EndpointPrefix begins the --listen-ip value of OA's sd-server, which
+// serves on the listener its launcher handed it, oa-endpoint:<N> (provider
+// kit KIT-PK4, http-inherited).
+const EndpointPrefix = "oa-endpoint:"
 
 // forbiddenFlags are condition 4's options in every spelling master-843's
 // common option table and server runtime accept. -l and
@@ -107,9 +113,13 @@ func ForbiddenEnvironment(name string) bool {
 // (condition 3). The provider sets the port and the model paths; a person
 // may set the device, memory and logging fields through ParseArgs.
 type Args struct {
-	// ListenPort is the loopback port the provider chose. --listen-ip
-	// 127.0.0.1 is always passed.
+	// ListenPort is the loopback port the provider chose for the
+	// publisher's sd-server; --listen-ip 127.0.0.1 is passed with it.
 	ListenPort int
+	// Endpoint is OA's sd-server's inherited endpoint, oa-endpoint:<N>,
+	// passed as --listen-ip with no port. A command line carries a
+	// ListenPort or an Endpoint.
+	Endpoint string
 	// DiffusionModel, T5XXL and TAE are the absolute paths of the pinned
 	// model files of a Wan set (condition 2).
 	DiffusionModel, T5XXL, TAE string
@@ -118,6 +128,13 @@ type Args struct {
 	// folder of its pinned latent upscaler (LTX addendum, amendment 1). A
 	// command line carries the Wan files or the LTX files.
 	LLM, VAE, AudioVAE, HiresUpscalersDir string
+	// HiresUpscalerFile is the held upscaler file itself and
+	// HiresUpscalerName the name requests use for it, passed to OA's
+	// sd-server as --hires-upscaler-file <name>=<path>: that build lists no
+	// folder (ruling 2026-11-28, amendment "the upscaler folder"). A command
+	// line carries HiresUpscalersDir (the publisher's build) or
+	// HiresUpscalerFile.
+	HiresUpscalerFile, HiresUpscalerName string
 
 	FlashAttention, DiffusionFlashAttention bool // --fa, --diffusion-fa
 	DiffusionConvDirect, VAEConvDirect      bool // --diffusion-conv-direct, --vae-conv-direct
@@ -138,12 +155,26 @@ type Args struct {
 // Build returns the command line, or the first field outside the reviewed
 // list, wrapping ErrArgument.
 func (a Args) Build() ([]string, error) {
-	if a.ListenPort < 1 || a.ListenPort > 65535 {
+	var out []string
+	switch {
+	case a.Endpoint != "":
+		n, err := strconv.ParseUint(strings.TrimPrefix(a.Endpoint, EndpointPrefix), 10, 64)
+		if a.ListenPort != 0 || !strings.HasPrefix(a.Endpoint, EndpointPrefix) || err != nil ||
+			a.Endpoint != EndpointPrefix+strconv.FormatUint(n, 10) {
+			return nil, fmt.Errorf("%w: --listen-ip %q", ErrArgument, a.Endpoint)
+		}
+		out = []string{"--listen-ip", a.Endpoint}
+	case a.ListenPort < 1 || a.ListenPort > 65535:
 		return nil, fmt.Errorf("%w: --listen-port %d", ErrArgument, a.ListenPort)
+	default:
+		out = []string{"--listen-ip", Loopback, "--listen-port", strconv.Itoa(a.ListenPort)}
 	}
 	type file struct{ flag, path string }
 	files := []file{{"--diffusion-model", a.DiffusionModel}, {"--t5xxl", a.T5XXL}, {"--tae", a.TAE}}
-	if a.LLM != "" || a.VAE != "" || a.AudioVAE != "" || a.HiresUpscalersDir != "" {
+	if a.HiresUpscalersDir != "" && a.HiresUpscalerFile != "" {
+		return nil, fmt.Errorf("%w: --hires-upscalers-dir and --hires-upscaler-file exclude each other", ErrArgument)
+	}
+	if a.LLM != "" || a.VAE != "" || a.AudioVAE != "" || a.HiresUpscalersDir != "" || a.HiresUpscalerFile != "" {
 		if a.T5XXL != "" || a.TAE != "" {
 			return nil, fmt.Errorf("%w: a command line carries the Wan files or the LTX files, not both", ErrArgument)
 		}
@@ -152,12 +183,22 @@ func (a Args) Build() ([]string, error) {
 			files = append(files, file{"--hires-upscalers-dir", a.HiresUpscalersDir})
 		}
 	}
-	out := []string{"--listen-ip", Loopback, "--listen-port", strconv.Itoa(a.ListenPort)}
+	upscaler := ""
+	if a.HiresUpscalerFile != "" {
+		if !filepath.IsAbs(a.HiresUpscalerFile) || strings.ContainsAny(a.HiresUpscalerFile, "\x00\r\n") ||
+			!upscalerName(a.HiresUpscalerName) {
+			return nil, fmt.Errorf("%w: --hires-upscaler-file needs a reviewed name and the absolute path of its pinned file", ErrArgument)
+		}
+		upscaler = a.HiresUpscalerName + "=" + a.HiresUpscalerFile
+	}
 	for _, p := range files {
 		if !filepath.IsAbs(p.path) || strings.ContainsAny(p.path, "\x00\r\n") {
 			return nil, fmt.Errorf("%w: %s needs the absolute path of its pinned file", ErrArgument, p.flag)
 		}
 		out = append(out, p.flag, p.path)
+	}
+	if upscaler != "" {
+		out = append(out, "--hires-upscaler-file", upscaler)
 	}
 	for _, s := range []struct {
 		on   bool
@@ -226,7 +267,8 @@ var (
 	// providerOwned are the options the provider sets itself.
 	providerOwned = map[string]bool{"-l": true, "--listen-ip": true, "--listen-port": true,
 		"--diffusion-model": true, "--t5xxl": true, "--tae": true,
-		"--llm": true, "--vae": true, "--audio-vae": true, "--hires-upscalers-dir": true}
+		"--llm": true, "--vae": true, "--audio-vae": true, "--hires-upscalers-dir": true,
+		"--hires-upscaler-file": true}
 )
 
 // ParseArgs reads the sd-server arguments a person configured into Args.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/go/peerclose"
 )
 
 // A UnixEndpoint is one engine's socket path and the test its server process
@@ -80,7 +81,10 @@ func dialUnix(ctx context.Context, endpoint UnixEndpoint) (net.Conn, error) {
 		conn.Close()
 		return nil, fmt.Errorf("%w: %w", ErrEnginePeer, err)
 	}
-	guarded := &boundConn{Conn: conn, binding: binding, verify: endpoint.Verify}
+	// Windows AF_UNIX can lose the engine's close; the watch lets reads see
+	// it. BindUnixServer takes the *net.UnixConn itself, so the watch wraps
+	// the bound socket, and boundConn stays outermost to recheck each read.
+	guarded := &boundConn{Conn: peerclose.Watch(conn), binding: binding, verify: endpoint.Verify, firstWrite: firstWrite{ctx: requestContext(ctx)}}
 	if err := guarded.check(); err != nil {
 		//unchecked: the check failure is the error returned
 		guarded.Close()
@@ -101,5 +105,5 @@ func (u *unixHosts) RoundTrip(req *http.Request) (*http.Response, error) {
 	if _, ok := u.resolve(req.URL.Hostname()); !ok {
 		return nil, fmt.Errorf("%w: no engine socket for %s", ErrEnginePeer, req.URL.Hostname())
 	}
-	return u.next.RoundTrip(req)
+	return u.next.RoundTrip(withRequestContext(req))
 }

@@ -32,6 +32,11 @@ class ModelBytesError(Exception):
         super().__init__(f"model bytes: {NAMES[code]}" + (f": {detail}" if detail else ""))
         self.code = code
 
+    @property
+    def word(self):
+        """The code's name, which a generated receiver reads (DEF-A14)."""
+        return NAMES[self.code]
+
 
 def is_uri(arg):
     return isinstance(arg, str) and arg.startswith("fd:")
@@ -315,3 +320,114 @@ def open(arg):  # noqa: A001 - the receiver's one entry point, as in the C heade
         raise
     mb.length, mb.sha256, mb.memory = u["length"], u["sha256"], u["memory"]
     return mb
+
+
+# The handle primitives of the shared language runtime (idl/LANGUAGE.md
+# DEF-A14; idl/EXCEPTIONS.md, class E2). A generated receiver takes them as
+# its ops argument: receive_loan(handle, oa_model_bytes.HANDLE_OPS).
+
+def _kind_memory(kind):
+    table = {"section": True, "file": False} if os.name == "nt" else {"memfd": True, "file": False}
+    if kind not in table:
+        raise ModelBytesError(EHANDLE, f"no {kind} object on this platform")
+    return table[kind]
+
+
+class _View:
+    """One read-only mapping: view is a memoryview of its bytes."""
+
+    def __init__(self, mb):
+        self._mb = mb
+        self.view = mb.view
+
+    def unmap(self):
+        self.view = None
+        if self._mb is not None:
+            self._mb.release()
+            self._mb = None
+
+
+def _canonical(handle):
+    """A value this process can hold a handle by. Windows ignores a HANDLE
+    value's two low bits, so h|1 to h|3 alias h; a descriptor is an int.
+    Every primitive treats another value as naming no handle: no_inherit and
+    map_readonly refuse it, close and read_document close nothing for it."""
+    if not isinstance(handle, int) or handle < 0:
+        return False
+    return handle & 3 == 0 if os.name == "nt" else handle <= 0x7FFFFFFF
+
+
+class HandleOps:
+    """read_document, no_inherit, map_readonly and close over this process's
+    handles: HANDLE values on Windows, descriptors elsewhere."""
+
+    def read_document(self, handle, limit):
+        """Read until the stream ends, at most limit bytes; close handle in
+        every case."""
+        if not _canonical(handle):
+            raise ModelBytesError(EHANDLE, "no handle value")
+        if os.name == "nt":
+            import msvcrt
+            try:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            except OSError:
+                self.close(handle)
+                raise ModelBytesError(EHANDLE, "no readable handle") from None
+        else:
+            fd = handle
+        data = bytearray()
+        try:
+            while True:
+                chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > limit:
+                    raise ModelBytesError(ESIZE, f"a document longer than {limit} bytes")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return bytes(data)
+
+    def no_inherit(self, handle):
+        if not _canonical(handle):
+            raise ModelBytesError(EHANDLE, "no handle value")
+        if os.name == "nt":
+            if not _k32.SetHandleInformation(handle, 1, 0):
+                raise ModelBytesError(EHANDLE, "SetHandleInformation")
+        else:
+            try:
+                os.set_inheritable(handle, False)
+            except (OSError, OverflowError):
+                raise ModelBytesError(EHANDLE, "no descriptor") from None
+
+    def map_readonly(self, handle, kind, offset, length):
+        if not _canonical(handle):
+            raise ModelBytesError(EHANDLE, "no handle value")
+        if offset < 0 or length <= 0 or offset + length > (1 << 64) - 1:
+            raise ModelBytesError(ESIZE, f"{length} bytes at {offset}")
+        mb = ModelBytes()
+        u = {"fd": handle, "memory": _kind_memory(kind), "offset": offset, "length": length}
+        try:
+            _open_handle(u, mb)
+        finally:
+            # The receiver closes the handle; the mapping outlives it.
+            mb._close = []
+        mb.length = length
+        return _View(mb)
+
+    def close(self, handle):
+        if not _canonical(handle):
+            return
+        if os.name == "nt":
+            _k32.CloseHandle(handle)
+        else:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+
+
+HANDLE_OPS = HandleOps()

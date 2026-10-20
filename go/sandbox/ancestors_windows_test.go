@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/supervision"
 	identity "github.com/openabstractions/abstraction-identity"
@@ -72,6 +73,8 @@ func (f fakeFile) WriteDACL(dacl string) error {
 	f.s.writes = append(f.s.writes, f.path)
 	return nil
 }
+
+func (f fakeFile) Key() (string, error) { return identity.FileKey(f.path) }
 
 func (fakeFile) Close() error { return nil }
 
@@ -295,6 +298,7 @@ func TestAttributeEntryText(t *testing.T) {
 func TestAttributeJudgements(t *testing.T) {
 	user := userSID(t)
 	const container = "S-1-15-2-1-2-3-4-5-6-7"
+	const capability = "S-1-15-3-1024-1-2-3-4-5-6-7-8"
 	list := func(sddl string) []ace {
 		l, err := aclEntries(sddl)
 		if err != nil {
@@ -306,19 +310,20 @@ func TestAttributeJudgements(t *testing.T) {
 		owner, dacl      string
 		reached, control bool
 	}{
-		"drive root":     {"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "D:PAI(A;;LC;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)", false, false},
-		"profiles":       {"S-1-5-18", "D:PAI(A;;0x1200a9;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false, false},
-		"profile folder": {"S-1-5-18", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user + ")", false, true},
-		"owned":          {user, "D:AI(A;OICIID;FA;;;SY)", false, true},
-		"denied":         {"S-1-5-18", "D:(D;;WD;;;" + user + ")(A;;FA;;;" + user + ")", false, false},
-		"packages":       {"S-1-5-18", "D:(A;;0x1200a9;;;AC)", true, false},
-		"capability":     {"S-1-5-18", "D:(A;;0x100080;;;" + supervision.ContainerCapabilitySID + ")", true, false},
-		"own entry":      {"S-1-5-18", "D:(A;;0x100080;;;" + container + ")", true, false},
-		"inherit only":   {"S-1-5-18", "D:(A;OICIIO;FA;;;AC)", false, false},
-		"denied package": {"S-1-5-18", "D:(D;;0x80;;;" + container + ")(A;;FA;;;AC)", false, false},
+		"drive root":       {"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", "D:PAI(A;;LC;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)", false, false},
+		"profiles":         {"S-1-5-18", "D:PAI(A;;0x1200a9;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", false, false},
+		"profile folder":   {"S-1-5-18", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user + ")", false, true},
+		"owned":            {user, "D:AI(A;OICIID;FA;;;SY)", false, true},
+		"denied":           {"S-1-5-18", "D:(D;;WD;;;" + user + ")(A;;FA;;;" + user + ")", false, false},
+		"packages":         {"S-1-5-18", "D:(A;;0x1200a9;;;AC)", true, false},
+		"capability":       {"S-1-5-18", "D:(A;;0x100080;;;" + capability + ")", true, false},
+		"other capability": {"S-1-5-18", "D:(A;;0x100080;;;" + legacyRootCapabilitySID + ")", false, false},
+		"own entry":        {"S-1-5-18", "D:(A;;0x100080;;;" + container + ")", true, false},
+		"inherit only":     {"S-1-5-18", "D:(A;OICIIO;FA;;;AC)", false, false},
+		"denied package":   {"S-1-5-18", "D:(D;;0x80;;;" + container + ")(A;;FA;;;AC)", false, false},
 	} {
 		l := list(c.dacl)
-		if got := allows(l, maskAttributes, container, allApplicationPackages, supervision.ContainerCapabilitySID); got != c.reached {
+		if got := allows(l, maskAttributes, container, allApplicationPackages, capability); got != c.reached {
 			t.Fatalf("%s: reached %v", name, got)
 		}
 		if got := accountControls(c.owner, l, user); got != c.control {
@@ -346,7 +351,7 @@ func TestAncestorAttributesOnARealTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rewriteDACL(sibling, siblingID, func(dacl string) (string, error) {
+	if _, err := rewriteDACL(sibling, siblingID, time.Now().Add(editLockWait), func(dacl string) (string, error) {
 		spans, err := aceSpans(dacl)
 		if err != nil {
 			return "", err
@@ -559,12 +564,16 @@ func TestReadExecuteAttributesGrantWithAFakeWriter(t *testing.T) {
 	}
 }
 
-// TestRootAttributesOnAFolder:the installer's entry for the facade's
-// capability is written once without propagation, read back, and removed
-// exactly, by SID, rights and flags; another entry for the same SID stays
-// (KIT-S7). A temporary folder stands in for a root.
+// TestRootAttributesOnAFolder: the root entry for an app's capability is
+// written once without propagation, read back, and removed exactly, by SID,
+// rights and flags; another entry for the same SID stays (KIT-S7). A
+// temporary folder stands in for a root.
 func TestRootAttributesOnAFolder(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	capability, err := supervision.AppCapabilitySID("kit-test-root")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -580,31 +589,31 @@ func TestRootAttributesOnAFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, want := range []bool{true, false} {
-		changed, err := GrantRootAttributes(root)
+		changed, err := grantRootEntry(root, capability)
 		if err != nil || changed != want {
 			t.Fatalf("grant %d: changed %v, %v", i, changed, err)
 		}
 	}
-	if present, err := RootAttributesPresent(root); err != nil || !present {
+	if present, err := rootEntryPresent(root, capability); err != nil || !present {
 		t.Fatalf("present %v, %v", present, err)
 	}
 	if after, err := snapshot(child); err != nil || after != childBefore {
 		t.Fatalf("the child changed: %q (%v)", after, err)
 	}
 	// Another entry for the capability, which the revoke must not take.
-	other := "(A;;CC;;;" + supervision.ContainerCapabilitySID + ")"
-	if _, err := rewriteDACL(root, "", func(dacl string) (string, error) {
+	other := "(A;;CC;;;" + capability + ")"
+	if _, err := rewriteDACL(root, "", time.Now().Add(editLockWait), func(dacl string) (string, error) {
 		return strings.Replace(dacl, "(A;;0x100080;", other+"(A;;0x100080;", 1), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	for i, want := range []bool{true, false} {
-		changed, err := RevokeRootAttributes(root)
+		changed, err := revokeRootEntry(root, capability)
 		if err != nil || changed != want {
 			t.Fatalf("revoke %d: changed %v, %v", i, changed, err)
 		}
 	}
-	if present, err := RootAttributesPresent(root); err != nil || present {
+	if present, err := rootEntryPresent(root, capability); err != nil || present {
 		t.Fatalf("present after revoke %v, %v", present, err)
 	}
 	after, err := snapshot(root)

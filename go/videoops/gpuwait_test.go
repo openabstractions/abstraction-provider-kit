@@ -47,19 +47,60 @@ func standbyGuard(t *testing.T) (*gpufault.Guard, standbyEvents) {
 	return guard, src
 }
 
-// A queued video held by standby ends gpu:standby at the wait bound.
-func TestVideoGPUWaitEndsAtBound(t *testing.T) {
+// A queued video held by standby ends gpu:standby when its caller's
+// deadline passes.
+func TestVideoGPUWaitEndsAtTheCallersDeadline(t *testing.T) {
 	guard, _ := standbyGuard(t)
-	old := GPUWaitBound
-	GPUWaitBound = 300 * time.Millisecond
-	t.Cleanup(func() { GPUWaitBound = old })
 	table := idleTable(t, defaultBounds(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
 	start := time.Now()
-	if word := table.admitGPU(context.Background(), guard, &Op{}); word != gpufault.WordStandby {
+	if word := table.admitGPU(ctx, guard, &Op{}); word != gpufault.WordStandby {
 		t.Fatalf("word %q", word)
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("waited %s", d)
+	}
+}
+
+// A queued video without a deadline waits in standby until its caller
+// cancels, with no bound of its own.
+func TestVideoGPUWaitWithoutDeadlineEndsAtTheCallersCancel(t *testing.T) {
+	guard, _ := standbyGuard(t)
+	table := idleTable(t, defaultBounds(), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	op := &Op{}
+	done := make(chan string, 1)
+	go func() { done <- table.admitGPU(ctx, guard, op) }()
+	waitQueuedForGPU(t, table, op)
+	select {
+	case word := <-done:
+		t.Fatalf("the wait ended with %q before the caller cancelled", word)
+	default:
+	}
+	cancel()
+	if word := <-done; word != gpufault.WordStandby {
+		t.Fatalf("word %q", word)
+	}
+}
+
+// waitQueuedForGPU returns once op waits for the GPU: admitGPU marks it
+// queued at position 1.
+func waitQueuedForGPU(t *testing.T, table *Table, op *Op) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		table.mu.Lock()
+		waiting := op.position == 1
+		table.mu.Unlock()
+		if waiting {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the op never waited for the GPU")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

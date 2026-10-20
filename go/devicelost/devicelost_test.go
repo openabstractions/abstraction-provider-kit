@@ -100,3 +100,15 @@ func TestConfirmedNeedsTheEngineGone(t *testing.T) {
 		t.Fatal("one failed check between good ones confirmed a loss")
 	}
 }
+
+// A device-lost line printed while a '#' load bar is open is still the
+// engine's own line.
+func TestDeviceLostAfterHashProgressBarIsMatched(t *testing.T) {
+	var found []string
+	w := New(nil, SDServer, func(marker string) { found = append(found, marker) })
+	w.Write([]byte("\r  |##########                                        | 12/60 - 0.50s/it"))
+	w.Write([]byte("ggml_vulkan: VK_ERROR_DEVICE_LOST\n"))
+	if strings.Join(found, ",") != "VK_ERROR_DEVICE_LOST" {
+		t.Fatalf("found %q", found)
+	}
+}

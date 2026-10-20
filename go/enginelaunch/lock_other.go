@@ -16,4 +16,4 @@ func lockDir(string) (*dirLock, error) {
 func (*dirLock) release() error { return nil }
 
 // held reads every directory as held, so the sweep removes nothing here.
-func held(string) bool { return true }
+func held(string) (bool, error) { return true, nil }

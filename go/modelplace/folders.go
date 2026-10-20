@@ -200,6 +200,22 @@ func defaultJobStoreFor(platform string, getenv func(string) string) string {
 	return JobStoreIn(state)
 }
 
+// ModelStoreIn is the model store of the runtime whose state folder is
+// state: its span records, admissions, catalogue and packages (provider kit
+// INF-MP15, INF-MP17).
+func ModelStoreIn(state string) string { return filepath.Join(state, "models") }
+
+// DefaultModelStore is ModelStoreIn the per-user RuntimeStateFor, the store
+// a provider host loads model files through. It is "" when this environment
+// names no data folder.
+func DefaultModelStore(getenv func(string) string) string {
+	jobs := defaultJobStoreFor(runtime.GOOS, getenv)
+	if jobs == "" {
+		return ""
+	}
+	return ModelStoreIn(filepath.Dir(jobs))
+}
+
 // OwnedRoots are OA's own folders, beside the models root a set folder lies
 // under, where the job service creates another name of a model file: the
 // runtime's job store, whose results LinkResult hard-links into a stage

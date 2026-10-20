@@ -34,7 +34,7 @@ var foreignEndpointSequence atomic.Uint64
 func TestALoadForeignMemoryBlocksNamesTheForeignProgram(t *testing.T) {
 	in := instrument.NewFixed()
 	engine := service.Subject{Program: `C:\oa\modelhostd.exe`, Account: "S-1-5-21-7-1001"}
-	ollama := instrument.Sample{PID: 7, Program: `C:\Users\p\AppData\Local\Programs\Ollama\ollama.exe`,
+	ollama := instrument.Sample{PID: 7, Program: `C:\Users\p\AppData\Local\Programs\Ollama\ollama.ExE`,
 		Account: "S-1-5-21-7-1001", Amount: 20 * foreignGiB}
 	in.Set(instrument.Card0, instrument.FixedResource{Capacity: 48 * foreignGiB, Samples: []instrument.Sample{ollama}})
 	table := service.NewTable(in, nil, time.Nanosecond)
@@ -57,7 +57,7 @@ func TestALoadForeignMemoryBlocksNamesTheForeignProgram(t *testing.T) {
 	t.Cleanup(h.Close)
 	const amount = 30 * foreignGiB
 	loaded := h.Ensure(context.Background(), "m", func() (holder.Component, error) {
-		return holder.Component{Amount: amount, Start: func() (holder.Owned, error) {
+		return holder.Component{Amount: amount, Start: func(context.Context) (holder.Owned, error) {
 			return nil, errors.New("a load the service refused was started")
 		}}, nil
 	})
@@ -79,19 +79,22 @@ func TestALoadForeignMemoryBlocksNamesTheForeignProgram(t *testing.T) {
 // A table that shows no foreign memory keeps the refusal it had: the sentence
 // fails open to the admission-estimate detail.
 func TestALoadWithNoForeignHoldKeepsItsDetail(t *testing.T) {
-	failure := &holder.Failure{Stage: holder.StageAcquire, Result: res.AcquireResult{Outcome: res.AcquireOutcomeInsufficient}}
-	var r *Refusal
-	if !errors.As(Load(instrument.Card0, "m", 1, failure), &r) || r.Detail == "" || r.App != "" || r.Word != holder.WordInsufficient {
-		t.Fatalf("a load with no foreign hold read %+v", r)
-	}
-	for program, want := range map[string]string{
-		`C:\Programs\Ollama\ollama.exe`:                "Ollama",
-		`C:\Programs\LM Studio\LM Studio.exe`:          "LM Studio",
-		"/usr/local/bin/ollama":                        "Ollama",
-		"msix:Microsoft.WindowsTerminal_8wekyb3d8bbwe": "Microsoft.WindowsTerminal",
+	for _, tc := range []struct {
+		program string
+		amount  int64
+	}{
+		{},
+		{program: "msix:bad-family", amount: foreignGiB},
 	} {
-		if got := programTitle(program); got != want {
-			t.Errorf("programTitle(%q) = %q, want %q", program, got, want)
+		failure := &holder.Failure{
+			Stage:          holder.StageAcquire,
+			Result:         res.AcquireResult{Outcome: res.AcquireOutcomeInsufficient},
+			ForeignProgram: tc.program,
+			ForeignAmount:  tc.amount,
+		}
+		var r *Refusal
+		if !errors.As(Load(instrument.Card0, "m", 1, failure), &r) || r.Detail == "" || r.App != "" || r.Word != holder.WordInsufficient {
+			t.Errorf("a load with no displayable foreign holder read %+v", r)
 		}
 	}
 }
@@ -120,5 +123,5 @@ func servedLeases(t *testing.T, table *service.Table, book *service.Book, permit
 		host.Close()
 		<-done
 	})
-	return res.New(endpoint)
+	return res.NewWithTransport(listen.FrameClient{Endpoint: endpoint})
 }

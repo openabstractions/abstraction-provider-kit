@@ -1,0 +1,7 @@
+[package]
+name = "abstraction-provider-engine"
+version = "0.0.0"
+edition = "2021"
+description = "Generated OpenAbstractions engine package manifest documents (oa-engine.json)"
+[lib]
+path = "../rs/abstraction/provider/engine/rec.rs"

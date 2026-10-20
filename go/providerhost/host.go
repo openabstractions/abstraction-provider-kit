@@ -76,7 +76,7 @@ func New(cfg Config) (*Host, error) {
 	if err != nil {
 		return nil, err
 	}
-	h, err := service.ListenDesignatedLeaf(cfg.Endpoint, p, inference.ExecutionLocal, cfg.RuntimePrograms...)
+	h, err := service.ListenDesignatedLeaf(p, inference.ExecutionLocal, cfg.RuntimePrograms...)
 	if err != nil {
 		_ = p.Close()
 		return nil, err

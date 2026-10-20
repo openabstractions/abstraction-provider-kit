@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
-	"github.com/openabstractions/abstraction-facade/go/supervision"
 	identity "github.com/openabstractions/abstraction-identity"
 	"golang.org/x/sys/windows"
 )
@@ -37,6 +37,8 @@ type securityFile interface {
 	// Read returns the owner's SID and the access list as SDDL ("D:...").
 	Read() (owner, dacl string, err error)
 	WriteDACL(dacl string) error
+	// Key is the object's file identity, which names its edit lock.
+	Key() (string, error)
 	Close() error
 }
 
@@ -129,6 +131,8 @@ func (h handleSecurity) WriteDACL(dacl string) error {
 	}
 	return windows.SetKernelObjectSecurity(windows.Handle(h.f.Fd()), info, sd)
 }
+
+func (h handleSecurity) Key() (string, error) { return identity.FileKeyOf(h.f) }
 
 func (h handleSecurity) Close() error { return h.f.Close() }
 
@@ -305,13 +309,27 @@ func readSecurity(path, id string) (string, string, []ace, error) {
 
 // rewriteDACL changes path's access list with edit, through one handle bound
 // to id, without propagation, and checks that the list Windows then holds is
-// the one written. It reports whether anything changed.
-func rewriteDACL(path, id string, edit func(string) (string, error)) (bool, error) {
+// the one written. It reports whether anything changed. Folders above a
+// grant are shared by every sandbox of the account: the read, the edit, the
+// write and the read-back run under the folder's edit lock, so each edit
+// starts from the list the previous one left and changes only its own
+// entries (KIT-S7). It holds one lock at a time and waits for it until
+// deadline.
+func rewriteDACL(path, id string, deadline time.Time, edit func(string) (string, error)) (bool, error) {
 	f, err := openSecurity(path, id, true)
 	if err != nil {
 		return false, fmt.Errorf("sandbox: open the access list of %s: %w", path, err)
 	}
 	defer f.Close()
+	key, err := f.Key()
+	if err != nil {
+		return false, fmt.Errorf("sandbox: the identity of %s: %w", path, err)
+	}
+	release, err := lockEdit(key, deadline)
+	if err != nil {
+		return false, fmt.Errorf("sandbox: %s: %w", path, err)
+	}
+	defer release()
 	return rewriteHeldDACL(path, f, edit)
 }
 
@@ -415,9 +433,16 @@ func (s *Setup) ungrantedAncestors(floor string) ([]ancestor, error) {
 // snapshot, then given one non-inherited Attributes entry for the container
 // without propagation; any other folder, such as a drive root, is reported in
 // Unreached and left alone. Remove takes the entries back, after a crash too.
-func (s *Setup) GrantAncestorAttributes() (*Ancestors, error) { return s.grantAncestors("") }
+//
+// capabilities names the capability SIDs the container's processes carry
+// (supervision.Options.Capabilities): a folder whose list grants one of them
+// Attributes, such as a drive root with a declared app's root entry
+// (KIT-S7), is reached.
+func (s *Setup) GrantAncestorAttributes(capabilities ...string) (*Ancestors, error) {
+	return s.grantAncestors("", capabilities...)
+}
 
-func (s *Setup) grantAncestors(floor string) (*Ancestors, error) {
+func (s *Setup) grantAncestors(floor string, capabilities ...string) (*Ancestors, error) {
 	if s.disk.TreeEdit != nil {
 		return nil, errors.New("sandbox: finish the captured tree edit before ancestor grants")
 	}
@@ -430,6 +455,7 @@ func (s *Setup) grantAncestors(floor string) (*Ancestors, error) {
 		return nil, err
 	}
 	user := token.User.Sid.String()
+	deadline := s.editDeadline()
 	out := &Ancestors{}
 	for _, a := range ancestors {
 		i := slices.IndexFunc(s.m.Grants, func(e Entry) bool { return e.ID == a.id })
@@ -442,7 +468,7 @@ func (s *Setup) grantAncestors(floor string) (*Ancestors, error) {
 				return nil, err
 			}
 			switch {
-			case allows(list, maskAttributes, s.m.SID, allApplicationPackages, supervision.ContainerCapabilitySID):
+			case allows(list, maskAttributes, append([]string{s.m.SID, allApplicationPackages}, capabilities...)...):
 				out.Reached = append(out.Reached, a.path)
 				continue
 			case !accountControls(owner, list, user):
@@ -461,7 +487,7 @@ func (s *Setup) grantAncestors(floor string) (*Ancestors, error) {
 			}
 		}
 		e := &s.m.Grants[i]
-		if _, err := rewriteDACL(e.Path, e.ID, func(dacl string) (string, error) {
+		if _, err := rewriteDACL(e.Path, e.ID, deadline, func(dacl string) (string, error) {
 			list, err := aclEntries(dacl)
 			if err != nil || hasAttributeEntry(list, s.m.SID) {
 				return dacl, err
@@ -483,70 +509,8 @@ func (s *Setup) grantAncestors(floor string) (*Ancestors, error) {
 }
 
 // revokeAttributes removes every explicit entry for sid from one recorded
-// ancestor, without propagation.
-func revokeAttributes(e Entry, sid string) error {
-	_, err := rewriteDACL(e.Path, e.ID, func(dacl string) (string, error) { return withoutExplicit(dacl, sid, false) })
+// ancestor, without propagation, waiting for its edit lock until deadline.
+func revokeAttributes(e Entry, sid string, deadline time.Time) error {
+	_, err := rewriteDACL(e.Path, e.ID, deadline, func(dacl string) (string, error) { return withoutExplicit(dacl, sid, false) })
 	return err
-}
-
-// AttributeRoots are the two folders above every account's files whose
-// access lists only an administrator changes: the system drive's root and
-// the profiles folder.
-//
-// TEMPORARY EXCEPTION (TODO.md "Temporary exception: sandbox root
-// attributes"): the per-machine installer gives the facade's
-// ContainerCapabilitySID Attributes on these two, so every OA container can
-// read their attributes. Remove these functions, the installer's custom
-// actions and the capability once the application that needs it resolves
-// its folders natively, released and pinned.
-func AttributeRoots() ([]string, error) {
-	windowsDir, err := windows.GetSystemWindowsDirectory()
-	if err != nil {
-		return nil, err
-	}
-	root := filepath.VolumeName(windowsDir) + `\`
-	profiles, err := windows.KnownFolderPath(windows.FOLDERID_UserProfiles, 0)
-	if err != nil {
-		return nil, err
-	}
-	out := []string{root, filepath.Clean(profiles)}
-	for _, p := range out {
-		if err := identity.LocalPath(p); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-// GrantRootAttributes adds one non-inherited Attributes entry for the
-// facade's ContainerCapabilitySID to path's access list without propagation.
-// An entry already there is no change. It needs an administrator for an
-// AttributeRoots folder. TEMPORARY EXCEPTION; see AttributeRoots.
-func GrantRootAttributes(path string) (bool, error) {
-	return rewriteDACL(path, "", func(dacl string) (string, error) {
-		list, err := aclEntries(dacl)
-		if err != nil || hasAttributeEntry(list, supervision.ContainerCapabilitySID) {
-			return dacl, err
-		}
-		return withAttributeACE(dacl, supervision.ContainerCapabilitySID)
-	})
-}
-
-// RevokeRootAttributes removes exactly the entry GrantRootAttributes writes,
-// by SID, rights and flags, without propagation; any other entry for the
-// capability stays. TEMPORARY EXCEPTION; see AttributeRoots.
-func RevokeRootAttributes(path string) (bool, error) {
-	return rewriteDACL(path, "", func(dacl string) (string, error) {
-		return withoutExplicit(dacl, supervision.ContainerCapabilitySID, true)
-	})
-}
-
-// RootAttributesPresent reports whether path holds GrantRootAttributes'
-// entry.
-func RootAttributesPresent(path string) (bool, error) {
-	_, _, list, err := readSecurity(path, "")
-	if err != nil {
-		return false, err
-	}
-	return hasAttributeEntry(list, supervision.ContainerCapabilitySID), nil
 }

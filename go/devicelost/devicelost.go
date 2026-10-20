@@ -66,11 +66,12 @@ var PyTorchEngine = LineForm{
 }
 
 // progressBar is the bar ggml-based engines redraw on one line while they
-// sample or decode ("  |=====     | 1/3 - 1.00s/it"). It ends with no line
+// sample or decode ("  |=====     | 1/3 - 1.00s/it"), and with "#" for "="
+// while it loads. It ends with no line
 // break, so the backend's next line of its own follows it on the same line;
 // the bar is the engine's own text and is set aside before the prefix is
 // matched.
-var progressBar = regexp.MustCompile(`^\s*\|[=>\- ]*\|\s*\d+/\d+\s*-\s*[0-9.]+(s/it|it/s)`)
+var progressBar = regexp.MustCompile(`^\s*\|[=#>\- ]*\|\s*\d+/\d+\s*-\s*[0-9.]+(s/it|it/s)`)
 
 // Match is the marker line carries in this form, or "".
 func (f LineForm) Match(line string) string {

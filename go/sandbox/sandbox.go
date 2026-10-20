@@ -1,10 +1,9 @@
 // Package sandbox runs an engine OA launches inside a Windows AppContainer
-// with no capability but the facade's ContainerCapabilitySID, which no
-// network or device access attaches to: one profile per engine kind, the file grants the
+// with no capability: one profile per engine kind, the file grants the
 // engine needs applied once at install or update with a manifest and a
 // snapshot of each granted path's access list, a launch check that refuses
 // when they are not in place, and a removal that deletes the profile and
-// every grant and proves each list is as it was (CONTRACT.md KIT-S1..KIT-S7;
+// every grant and proves each list is as it was (CONTRACT.md KIT-S1..KIT-S9;
 // research/engine-sandbox/REPORT.md).
 //
 // The container is the engine's network containment: a capability-less
@@ -15,15 +14,18 @@
 package sandbox
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	identity "github.com/openabstractions/abstraction-identity"
+	"github.com/openabstractions/abstraction-identity/go/recordfile"
 )
 
 // Access is what a grant lets the container do with a path and what it
@@ -44,13 +46,11 @@ const (
 	Attributes Access = "sa"
 	// ReadExecuteAttributes is ReadExecute plus FILE_WRITE_ATTRIBUTES: the
 	// container may also set the timestamps and attribute bits of what it
-	// reads, and still writes no content and deletes nothing.
-	//
-	// TEMPORARY EXCEPTION (TODO.md "Temporary exception: sandbox root
-	// attributes"): Bun 1.3.14's module loader opens every module file with
-	// FILE_WRITE_ATTRIBUTES, so a JavaScript package an application imports
-	// inside the container needs it (live run 2026-10-06). Remove it when
-	// Bun opens modules for reading only, released and pinned.
+	// reads, and still writes no content and deletes nothing. A box grants
+	// it only on the run-from folders of an app whose declaration carries
+	// the write-attributes widening (box KIT-B3, ruling 49 item 1): Bun
+	// 1.3.14's module loader opens every module file with
+	// FILE_WRITE_ATTRIBUTES.
 	ReadExecuteAttributes Access = "rxa"
 )
 
@@ -91,6 +91,14 @@ const (
 	PhaseReady Phase = "ready"
 	// PhaseRemoving: Setup is removing the sandbox; no engine launches.
 	PhaseRemoving Phase = "removing"
+	// PhaseGranting: GrantLive is adding a grant to a ready sandbox, or
+	// stopped before it finished; no new launch starts until Remove restores
+	// the sandbox (KIT-S8).
+	PhaseGranting Phase = "granting"
+	// PhaseRevoking: RevokeLive is taking one grant back from a ready
+	// sandbox, or stopped before it finished; no new launch starts until
+	// Remove restores the sandbox (KIT-S8).
+	PhaseRevoking Phase = "revoking"
 )
 
 // An Entry is one grant as the manifest records it: the path, the access,
@@ -133,7 +141,11 @@ type treeObject struct {
 	Path      string `json:"path"`
 	ID        string `json:"id"`
 	Directory bool   `json:"directory"`
-	Before    string `json:"before"`
+	// Link marks a symbolic link or junction below the grant: its own access
+	// list is edited, through a handle on the link itself, and what it names
+	// is never reached (KIT-S2). ID is the link's own identity.
+	Link   bool   `json:"link,omitempty"`
+	Before string `json:"before"`
 }
 
 type treeEdit struct {
@@ -225,6 +237,17 @@ func ApplicationProfileName(application, label string) (string, error) {
 	return name, nil
 }
 
+// readShared reads path with delete sharing, so a manifest replace may
+// proceed while this read holds the previous manifest.
+func readShared(path string) ([]byte, error) {
+	f, err := recordfile.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
+}
+
 // ReadManifest reads the manifest at path.
 func ReadManifest(path string) (*Manifest, error) {
 	disk, err := readManifestDisk(path)
@@ -241,7 +264,7 @@ func readManifestDisk(path string) (*manifestDisk, error) {
 	if err := identity.LocalPath(path); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readShared(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: no manifest at %s", ErrNotInstalled, path)
 	}
@@ -293,7 +316,9 @@ func writeManifestDisk(path string, disk *manifestDisk) error {
 		os.Remove(temp.Name())
 		return err
 	}
-	if err := retryManifestRename(func() error { return os.Rename(temp.Name(), path) }); err != nil {
+	// Readers share delete, so the replace never waits for one. A holder
+	// outside OA that does not share delete refuses it at once.
+	if err := recordfile.Replace(context.Background(), temp.Name(), path); err != nil {
 		//unchecked: the rename failure is the error returned
 		os.Remove(temp.Name())
 		return err
@@ -308,8 +333,8 @@ func lockPath(manifest string) string { return manifest + ".lock" }
 
 // Ancestors is what Setup.GrantAncestorAttributes found above the granted
 // paths (KIT-S7): the folders it granted Attributes, those the container
-// already reaches (through its own SID, ALL APPLICATION PACKAGES or the
-// facade's ContainerCapabilitySID), and those it could not grant because
+// already reaches (through its own SID, ALL APPLICATION PACKAGES or a
+// capability the caller names), and those it could not grant because
 // this account does not control their access list, such as a drive root.
 type Ancestors struct {
 	Granted, Reached, Unreached []string

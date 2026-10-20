@@ -36,12 +36,33 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "quick":
 		os.Exit(0)
+	case "root-attributes":
+		rootAttributesChild()
+		os.Exit(0)
 	case "hang":
 		time.Sleep(time.Hour)
 		os.Exit(0)
 	case "tree-crash":
 		crashTreeEditChild()
 		os.Exit(2)
+	case "edit-lock-squat":
+		squatEditLock()
+		os.Exit(0)
+	case "edit-lock-exit":
+		// The process exits holding the lock.
+		if _, err := lockFor(os.Getenv("OA_EDIT_LOCK_KEY"), time.Second); err != nil {
+			fmt.Println(err)
+			os.Exit(1)
+		}
+		fmt.Println("taken")
+		io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}
+	// Tests never record into the machine's own sandbox folder: this one
+	// does not exist, and a test that needs one makes its own
+	// (newMachineRig).
+	rootOps.machine = func() (string, error) {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("oa-kit-test-no-machine-%d", os.Getpid())), nil
 	}
 	os.Exit(personfolders.Main(m))
 }
@@ -75,6 +96,15 @@ func loopback() string {
 // JSON line.
 func boundaries() {
 	out := map[string]string{"loopback": loopback(), "loopback_udp": "blocked"}
+	// A TCP listener opens inside the container; the test's own connect to
+	// it, which loopback isolation drops, is the deny (KIT-P7).
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		out["listener"] = "refused"
+	} else {
+		out["listener"] = listener.Addr().String()
+		defer listener.Close()
+	}
 	// A datagram to the test's loopback receiver; the receiver, not this
 	// reply, says whether it arrived.
 	if c, err := net.Dial("udp", os.Getenv("OA_LOOPBACK_UDP")); err == nil {
@@ -150,7 +180,8 @@ func boundaries() {
 		windows.CloseHandle(h)
 	}
 	out["lent"] = "absent"
-	if line, err := bufio.NewReader(os.Stdin).ReadString('\n'); err == nil {
+	stdin := bufio.NewReader(os.Stdin)
+	if line, err := stdin.ReadString('\n'); err == nil {
 		if v, err := strconv.ParseUint(strings.TrimSpace(line), 10, 64); err == nil {
 			f := os.NewFile(uintptr(v), "lent")
 			if b, err := io.ReadAll(f); err == nil {
@@ -164,6 +195,8 @@ func boundaries() {
 	}
 	b, _ := json.Marshal(out)
 	fmt.Println(string(b))
+	// The listener stays open until the test has tried it and closed stdin.
+	_, _ = io.Copy(io.Discard, stdin)
 }
 
 // childBinary is a copy of this test binary in the rig's engine folder,
@@ -286,15 +319,34 @@ func TestContainedEngineBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Fprintf(inW, "%d\n", v)
+	report, _ := bufio.NewReader(outR).ReadString('\n')
+	var got map[string]string
+	if err := json.Unmarshal([]byte(report), &got); err != nil {
+		inW.Close()
+		t.Fatalf("the child said %q (%s)", report, stderr.String())
+	}
+	if !p.NetworkDenied() {
+		t.Error("a contained engine is not reported as denied the network")
+	}
+	// The container's listener answers nobody outside it.
+	listenerReached := "no listener"
+	if strings.HasPrefix(got["listener"], "127.0.0.1:") {
+		listenerReached = "dropped"
+		if c, err := net.DialTimeout("tcp", got["listener"], 300*time.Millisecond); err == nil {
+			listenerReached = "reached"
+			c.Close()
+		}
+	}
 	inW.Close()
-	report, _ := io.ReadAll(outR)
+	_, _ = io.Copy(io.Discard, outR)
 	outR.Close()
 	<-p.Exited()
 	l.Close()
-	var got map[string]string
-	if err := json.Unmarshal(report, &got); err != nil {
-		t.Fatalf("the child said %q (%s)", report, stderr.String())
+	if listenerReached == "reached" {
+		t.Errorf("the test reached the contained engine's TCP listener %s", got["listener"])
 	}
+	t.Logf("contained TCP listener: %s (%s)", got["listener"], listenerReached)
+	delete(got, "listener")
 	want := map[string]string{"loopback": "blocked", "child": "blocked", "state": "written",
 		"documents": "denied", "outside": "denied", "pipe": "pong", "pipe_server": "denied", "lent": "x"}
 	if outside != "" {

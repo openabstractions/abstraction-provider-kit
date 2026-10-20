@@ -31,6 +31,12 @@ type Exit struct {
 	// Provider names the provider that started the engine, the one a stop
 	// is credited to; empty reads "the provider".
 	Provider string
+	// Output is the engine's last output lines (Log.Tail) when its provider
+	// started it with a Log. Engine output carries prompts and serves several apps
+	// (KIT-P2): a notable exit's record carries it as crash.output.private,
+	// which only the provider and the person read (logging LOG-P12; ruling
+	// 2026-11-23 logging adoption 6).
+	Output string
 }
 
 // How is the end in words: stopped by the provider, crashed with its
@@ -71,7 +77,7 @@ func (x Exit) Notable() bool {
 	return x.Unknown != "" || !x.Stopped && (x.Code != 0 || x.Signal != "" || x.MemoryLimitHit)
 }
 
-// Line is the exit as one line for stderr and the engine's log.
+// Line is the exit as one line for stderr.
 func (x Exit) Line() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s for %s (pid %d) %s after %.1f s", x.Engine, x.Model, x.PID, x.How(), x.Runtime.Seconds())
@@ -138,16 +144,20 @@ func (x Exit) Log(logger *slog.Logger) {
 		}
 		attrs = append(attrs, slog.String("abnormal_exits", strings.Join(ids, ",")))
 	}
+	if x.Output != "" && x.Notable() {
+		attrs = append(attrs, slog.String("crash.output.private", x.Output))
+	}
 	logger.LogAttrs(context.Background(), level, "engine exit", attrs...)
 }
 
 // exitLineWait bounds the wait for an ended engine's output to drain before
-// its exit line is written to the engine's log.
+// its exit is reported.
 const exitLineWait = 2 * time.Second
 
-// reportExit hands an observed exit to the engine's log, when the provider
-// owns that stream, and to the provider's exit hook. The line is written
-// after the engine's own output has ended, so it is the log's last line.
+// reportExit hands an observed exit to log, the stream that took the
+// engine's output when the provider owns it, and to the provider's exit
+// hook. It runs after the engine's own output has ended: the exit's line is
+// the stream's last, and its record follows the engine's last line record.
 func reportExit(spec Spec, x Exit, log io.Writer) {
 	x.Provider = spec.Provider
 	if log != nil {

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -17,19 +18,6 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
-
-// A Windows reader without delete sharing can briefly block replacing the manifest.
-func retryManifestRename(rename func() error) error {
-	waits := [...]time.Duration{25 * time.Millisecond, 75 * time.Millisecond, 150 * time.Millisecond, 250 * time.Millisecond}
-	for attempt := 0; ; attempt++ {
-		err := rename()
-		if attempt == len(waits) ||
-			!errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return err
-		}
-		time.Sleep(waits[attempt])
-	}
-}
 
 var (
 	userenv              = windows.NewLazySystemDLL("userenv.dll")
@@ -127,6 +115,22 @@ func ProfileExists(sid string) bool {
 	return true
 }
 
+// ProfileFolder is the folder Windows keeps for the profile whose SID is sid,
+// which its container reads and writes with no grant: a box's home.
+func ProfileFolder(sid string) (string, error) {
+	s, err := windows.UTF16PtrFromString(sid)
+	if err != nil {
+		return "", err
+	}
+	var p *uint16
+	hr, _, _ := procContainerFolder.Call(uintptr(unsafe.Pointer(s)), uintptr(unsafe.Pointer(&p)))
+	if hr != 0 {
+		return "", fmt.Errorf("sandbox: GetAppContainerFolderPath %s: HRESULT 0x%08X", sid, uint32(hr))
+	}
+	defer windows.CoTaskMemFree(unsafe.Pointer(p))
+	return windows.UTF16PtrToString(p), nil
+}
+
 // DeleteProfile deletes the profile name: its mapping and its folder. A
 // profile that does not exist is no error.
 func DeleteProfile(name string) error {
@@ -203,7 +207,7 @@ func validateManifestAuthority(m *Manifest) error {
 	if m.SID != "" && m.SID != sid.String() || m.SID == "" && len(m.Grants) > 0 {
 		return fmt.Errorf("sandbox: the manifest's profile and SID do not name one container")
 	}
-	if m.Phase != PhaseInstalling && m.Phase != PhaseReady && m.Phase != PhaseRemoving {
+	if m.Phase != PhaseInstalling && m.Phase != PhaseReady && m.Phase != PhaseRemoving && m.Phase != PhaseGranting && m.Phase != PhaseRevoking {
 		return fmt.Errorf("sandbox: the manifest has an unknown phase %q", m.Phase)
 	}
 	for _, e := range m.Grants {
@@ -262,6 +266,9 @@ func Profiles(prefix string) ([]string, error) {
 // link to whatever it names then, and a later revoke to whatever it names
 // later. It reports whether the path is a folder.
 func checkPath(p string) (bool, error) {
+	if err := identity.LocalPath(p); err != nil {
+		return false, err
+	}
 	info, err := pathInfo(p)
 	if err != nil {
 		return false, err
@@ -275,16 +282,25 @@ func pathInfo(p string) (os.FileInfo, error) {
 	if !filepath.IsAbs(p) {
 		return nil, fmt.Errorf("sandbox: %q is not an absolute path", p)
 	}
-	if err := identity.LocalPath(p); err != nil {
+	// The drive is judged as identity judges it; each name below it is read
+	// literally (literalPath), so a name Win32 would rewrite, such as "x.",
+	// "..." or "NUL", which a box can make below a grant, is that object.
+	volume := filepath.VolumeName(p)
+	if err := identity.LocalPath(volume + `\`); err != nil {
 		return nil, err
+	}
+	if strings.Contains(p[len(volume):], ":") {
+		return nil, fmt.Errorf("sandbox: %q names a data stream", p)
 	}
 	var leaf os.FileInfo
 	for at := filepath.Clean(p); ; at = filepath.Dir(at) {
-		info, err := os.Lstat(at)
+		info, err := os.Lstat(literalPath(at))
 		if err != nil {
 			return nil, err
 		}
-		if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+		if link, err := pathIsLink(at, info); err != nil {
+			return nil, err
+		} else if link {
 			return nil, fmt.Errorf("sandbox: %s is a link or a junction; grant the folder it names", at)
 		}
 		if leaf == nil {
@@ -328,7 +344,7 @@ func openACL(path string, write bool, expectedID string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	p, err := windows.UTF16PtrFromString(path)
+	p, err := windows.UTF16PtrFromString(literalPath(path))
 	if err != nil {
 		return nil, err
 	}
@@ -343,7 +359,11 @@ func openACL(path string, write bool, expectedID string) (*os.File, error) {
 	}
 	f := os.NewFile(uintptr(h), path)
 	got, err := f.Stat()
-	if err != nil || !os.SameFile(want, got) || got.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+	link := true
+	if err == nil {
+		link, err = handleIsLink(h)
+	}
+	if err != nil || !os.SameFile(want, got) || link {
 		f.Close()
 		return nil, fmt.Errorf("sandbox: %s changed identity or became a link before its access list was opened: %v", path, err)
 	}
@@ -355,6 +375,56 @@ func openACL(path string, write bool, expectedID string) (*os.File, error) {
 		}
 	}
 	return f, nil
+}
+
+// openLinkACL opens the link at path as itself, never what it names, for its
+// own access list (KIT-S2): every folder above it is a plain local folder, it
+// is a link when Lstat reads it and when the handle reads it, and both name
+// one object. A non-empty expectedID must be the link's own file identity.
+// It returns the handle and that identity.
+func openLinkACL(path string, write bool, expectedID string) (*os.File, string, error) {
+	if !filepath.IsAbs(path) || filepath.Dir(path) == path {
+		return nil, "", fmt.Errorf("sandbox: %q is not a link below a folder", path)
+	}
+	if _, err := pathInfo(filepath.Dir(path)); err != nil {
+		return nil, "", err
+	}
+	want, err := os.Lstat(literalPath(path))
+	if err != nil {
+		return nil, "", err
+	}
+	if link, err := pathIsLink(path, want); err != nil || !link {
+		return nil, "", fmt.Errorf("sandbox: %s is no longer a link (%v)", path, err)
+	}
+	p, err := windows.UTF16PtrFromString(literalPath(path))
+	if err != nil {
+		return nil, "", err
+	}
+	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
+	if write {
+		access |= windows.WRITE_DAC
+	}
+	h, err := windows.CreateFile(p, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil,
+		windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	f := os.NewFile(uintptr(h), path)
+	got, err := f.Stat()
+	link := false
+	if err == nil {
+		link, err = handleIsLink(h)
+	}
+	if err != nil || !os.SameFile(want, got) || !link {
+		f.Close()
+		return nil, "", fmt.Errorf("sandbox: %s changed identity or stopped being a link before its access list was opened: %v", path, err)
+	}
+	id, err := identity.FileKeyOf(f)
+	if err != nil || expectedID != "" && id != expectedID {
+		f.Close()
+		return nil, "", fmt.Errorf("sandbox: the link %s changed file identity since it was captured: %s (%v)", path, id, err)
+	}
+	return f, id, nil
 }
 
 // daclOf reads path's access list.
@@ -506,7 +576,7 @@ func changeACLID(path, expectedID string, sid *windows.SID, access windows.ACCES
 		return err
 	}
 	defer held.close()
-	_, err = held.apply(sid, operation)
+	_, err = held.apply(sid, operation, time.Now().Add(editLockWait))
 	return err
 }
 
@@ -617,20 +687,49 @@ func reaches(path, sid string, access Access) (bool, error) {
 	return allowed&want == want, nil
 }
 
+// Reaches reports whether path's own access list already lets the container
+// sid do access, through its own entry or ALL APPLICATION PACKAGES, as the
+// Program Files and Windows folders do for read-execute. A box needs no
+// grant there, and its account could not write one.
+func Reaches(path, sid string, access Access) (bool, error) {
+	if !access.valid() {
+		return false, fmt.Errorf("sandbox: %q is no access", access)
+	}
+	return reaches(path, sid, access)
+}
+
 // Holders is every path at or below root whose access list names sid: after
-// a removal there is none (KIT-S4). Links and junctions below root are not
-// followed.
+// a removal there is none (KIT-S4). A link or junction below root is judged
+// by its own access list and never followed. A file root is judged alone.
 func Holders(root, sid string) ([]string, error) {
 	var out []string
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	walk := walkTree
+	if info, err := os.Lstat(literalPath(root)); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		link, err := pathIsLink(root, info)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
-			return fmt.Errorf("sandbox: %s is a link or junction below a grant; remove it before removing the sandbox", p)
-		}
-		_, acl, err := daclOf(p)
-		if err != nil {
+		walk = func(root string, visit func(string, bool, bool) error) error { return visit(root, false, link) }
+	}
+	err := walk(root, func(p string, _, link bool) error {
+		var acl *windows.ACL
+		var err error
+		if link {
+			f, _, err := openLinkACL(p, false, "")
+			if err != nil {
+				return err
+			}
+			sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+			f.Close()
+			if err != nil {
+				return fmt.Errorf("sandbox: read the access list of the link %s: %w", p, err)
+			}
+			if acl, _, err = sd.DACL(); err != nil {
+				return err
+			}
+		} else if _, acl, err = daclOf(p); err != nil {
 			return err
 		}
 		list, err := entries(acl)
@@ -645,24 +744,25 @@ func Holders(root, sid string) ([]string, error) {
 	return out, err
 }
 
-// openLock opens the sandbox's lock: alone for Setup, which may create it,
-// shared for a launch, which only opens one Setup made.
-func openLock(manifest string, alone bool) (windows.Handle, error) {
-	p, err := windows.UTF16PtrFromString(lockPath(manifest))
-	if err != nil {
-		return 0, err
+// openLock takes the sandbox's lock: alone for Setup, which may create it,
+// shared for a launch, which only opens one Setup made. Both are LockFileEx
+// locks on the lock file (lockFile). Without wait, a lock another holds
+// reads at once: ErrInUse for Setup, ErrBusy for a launch. With wait, a
+// shared lock waits for Setup until wait ends, which reads ErrBusy.
+func openLock(manifest string, alone bool, wait ...context.Context) (windows.Handle, error) {
+	var within context.Context
+	if len(wait) > 0 {
+		within = wait[0]
 	}
-	access, share, disposition := uint32(windows.GENERIC_READ), uint32(windows.FILE_SHARE_READ), uint32(windows.OPEN_EXISTING)
-	if alone {
-		access, share, disposition = windows.GENERIC_READ|windows.GENERIC_WRITE, 0, windows.OPEN_ALWAYS
-	}
-	h, err := windows.CreateFile(p, access, share, nil, disposition, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	h, err := lockFile(lockPath(manifest), alone, alone, within)
 	switch {
 	case err == nil:
 		return h, nil
-	case errors.Is(err, windows.ERROR_SHARING_VIOLATION) && alone:
+	case errors.Is(err, errLockHeld) && alone:
 		return 0, ErrInUse
-	case errors.Is(err, windows.ERROR_SHARING_VIOLATION):
+	case errors.Is(err, errLockHeld) && within != nil && within.Err() != nil:
+		return 0, fmt.Errorf("%w: Setup held the sandbox beside %s until the wait ended: %w", ErrBusy, manifest, within.Err())
+	case errors.Is(err, errLockHeld):
 		return 0, ErrBusy
 	case errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND):
 		return 0, fmt.Errorf("%w: no sandbox lock beside %s", ErrNotInstalled, manifest)
@@ -698,13 +798,26 @@ type Setup struct {
 	m        *Manifest
 	disk     *manifestDisk
 	sid      *windows.SID
+	// deadline, when set, ends every wait for an edit lock of this
+	// Setup's calls: a live grant's tree and ancestor edits share one.
+	deadline time.Time
+}
+
+// editDeadline is the deadline the edits of one call wait for their edit
+// locks until (KIT-S7).
+func (s *Setup) editDeadline() time.Time {
+	if !s.deadline.IsZero() {
+		return s.deadline
+	}
+	return time.Now().Add(editLockWait)
 }
 
 // Begin starts an install or update of the sandbox whose manifest is at
 // manifest, for the profile name: it takes the lock alone (ErrInUse while
 // an engine runs in it), records the phase installing before anything
 // else, and creates the profile or adopts the one a stopped install left.
-// The manifest's folder must exist.
+// The manifest's folder must exist. On a per-machine install it first lists
+// the manifest in the account's machine record (KIT-S9).
 func Begin(manifest, profile string) (*Setup, error) {
 	if err := checkManifestPath(manifest); err != nil {
 		return nil, err
@@ -720,6 +833,11 @@ func Begin(manifest, profile string) (*Setup, error) {
 	fail := func(err error) (*Setup, error) {
 		s.Close()
 		return nil, err
+	}
+	// The machine record lists the manifest before anything changes, so an
+	// elevated removal of OA reaches this sandbox (KIT-S9).
+	if err := registerManifest(manifest); err != nil {
+		return fail(err)
 	}
 	disk, err := readManifestDisk(manifest)
 	switch {
@@ -785,12 +903,15 @@ func (s *Setup) GrantBound(grant Grant, expectedID string) error {
 }
 
 func (s *Setup) grant(grants []Grant, expectedID string) error {
+	deadline := s.editDeadline()
 	if s.disk.TreeEdit != nil {
-		if _, err := editManifestTree(s.manifest, s.disk, s.sid, s.disk.TreeEdit.Mode, nil); err != nil {
+		if _, err := editManifestTree(s.manifest, s.disk, s.sid, s.disk.TreeEdit.Mode, nil, deadline); err != nil {
 			return err
 		}
 	}
 	for _, g := range grants {
+		// One spelling from here on: the literal opens below read it as is.
+		g.Path = filepath.Clean(g.Path)
 		if !g.Access.valid() || g.Access == Attributes {
 			return fmt.Errorf("sandbox: %q is no access Grant applies; GrantAncestorAttributes writes Attributes", g.Access)
 		}
@@ -889,7 +1010,7 @@ func (s *Setup) grant(grants []Grant, expectedID string) error {
 			return err
 		}
 		s.disk.TreeEdit = held.plan
-		_, err = editManifestTree(s.manifest, s.disk, s.sid, "grant", held)
+		_, err = editManifestTree(s.manifest, s.disk, s.sid, "grant", held, deadline)
 		if err != nil {
 			return err
 		}
@@ -982,8 +1103,10 @@ func Remove(manifest string, keepProfile bool) (*Removal, error) {
 		return nil, err
 	}
 	var problems []error
+	// The edits of one removal share one wait for their edit locks.
+	deadline := time.Now().Add(editLockWait)
 	if disk.TreeEdit != nil {
-		changed, err := editManifestTree(manifest, disk, sid, "revoke", nil)
+		changed, err := editManifestTree(manifest, disk, sid, "revoke", nil, deadline)
 		out.Changed = append(out.Changed, changed...)
 		if err != nil {
 			windows.CloseHandle(lock)
@@ -995,7 +1118,7 @@ func Remove(manifest string, keepProfile bool) (*Removal, error) {
 		if e.Access == Attributes {
 			// An ancestor's entry is taken back without propagation, as it
 			// was written (KIT-S7).
-			if err := revokeAttributes(e, sid.String()); err != nil {
+			if err := revokeAttributes(e, sid.String(), deadline); err != nil {
 				problems = append(problems, err)
 				continue
 			}
@@ -1008,7 +1131,7 @@ func Remove(manifest string, keepProfile bool) (*Removal, error) {
 			continue
 		}
 		disk.TreeEdit = held.plan
-		changed, err := editManifestTree(manifest, disk, sid, "revoke", held)
+		changed, err := editManifestTree(manifest, disk, sid, "revoke", held, deadline)
 		out.Changed = append(out.Changed, changed...)
 		if err != nil {
 			// The one durable edit must not be replaced by another capture.
@@ -1171,4 +1294,230 @@ func (l *Launch) Close() {
 		windows.CloseHandle(l.lock)
 		l.lock = 0
 	}
+}
+
+// liveLockPath is the file one GrantLive holds alone, so two live grants on
+// one sandbox never interleave their manifest writes.
+func liveLockPath(manifest string) string { return manifest + ".live" }
+
+// GrantLive is GrantLiveContext with a 10-second context.
+func GrantLive(manifest string, grant Grant, expectedID string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), editLockWait)
+	defer cancel()
+	return GrantLiveContext(ctx, manifest, grant, expectedID)
+}
+
+// GrantLiveContext adds one grant to a ready sandbox while launches in it may be
+// running (KIT-S8). Its locks and access list edits wait until ctx ends,
+// at most 10 seconds for each edit. Windows checks access at each open, so a running
+// process opens the path at once, with no restart. It holds the sandbox's
+// lock shared, as a launch does, which keeps Setup and Remove out, and a
+// second lock alone, which keeps another live grant out. The manifest reads
+// PhaseGranting while the grant applies, and the entry and its access list
+// snapshot are recorded before the access list changes, as Setup records
+// them: a crash leaves a manifest Remove restores in full (KIT-S4). A path
+// already holding an ancestor's Attributes entry is refused: it is granted
+// at the next Setup. expectedID binds the path to the file identity the
+// person approved; it may not be empty.
+func GrantLiveContext(ctx context.Context, manifest string, grant Grant, expectedID string) (err error) {
+	if expectedID == "" {
+		return errors.New("sandbox: approved file identity required")
+	}
+	release, err := holdLive(ctx, manifest)
+	if err != nil {
+		return err
+	}
+	defer release()
+	disk, err := readManifestDisk(manifest)
+	if err != nil {
+		return err
+	}
+	m := &disk.Manifest
+	if err := validateManifestAuthority(m); err != nil {
+		return err
+	}
+	if m.Phase != PhaseReady || disk.TreeEdit != nil {
+		return fmt.Errorf("%w (%s); the sandbox is restored at its next start", ErrBusy, m.Phase)
+	}
+	sid, err := deriveSID(m.Profile)
+	if err != nil {
+		return err
+	}
+	if sid.String() != m.SID || !ProfileExists(m.SID) {
+		return fmt.Errorf("%w: the profile %s is missing", ErrNotInstalled, m.Profile)
+	}
+	for _, e := range m.Grants {
+		if e.Access != Attributes {
+			continue
+		}
+		if same, err := identity.SameFile(e.Path, grant.Path); err == nil && same {
+			return fmt.Errorf("sandbox: %s is a folder above a granted folder; it is granted when the sandbox starts again", grant.Path)
+		}
+	}
+	m.Phase = PhaseGranting
+	if err := writeManifestDisk(manifest, disk); err != nil {
+		return err
+	}
+	if err := step("granting"); err != nil {
+		return err
+	}
+	s := &Setup{manifest: manifest, m: m, disk: disk, sid: sid, deadline: editDeadlineOf(ctx)}
+	if err := s.grant([]Grant{grant}, expectedID); err != nil {
+		if disk.TreeEdit == nil && !slices.ContainsFunc(m.Grants, func(e Entry) bool { return !e.Applied }) {
+			// Nothing half-applied: the sandbox is as it was.
+			m.Phase = PhaseReady
+			err = errors.Join(err, writeManifestDisk(manifest, disk))
+		}
+		return err
+	}
+	if _, err := s.grantAncestors(""); err != nil {
+		return err
+	}
+	m.Phase = PhaseReady
+	return writeManifestDisk(manifest, disk)
+}
+
+// holdLive takes what one live change holds (KIT-S8): the sandbox's lock
+// shared, as a launch holds it, which keeps Setup and Remove out, and the
+// .live lock alone, which keeps another live change out. Both are waitable
+// LockFileEx locks; each waits until ctx ends, which reads ErrBusy.
+func holdLive(ctx context.Context, manifest string) (release func(), err error) {
+	if err := checkManifestPath(manifest); err != nil {
+		return nil, err
+	}
+	shared, err := openLock(manifest, false, ctx)
+	if err != nil {
+		return nil, err
+	}
+	live, err := lockFile(liveLockPath(manifest), true, true, ctx)
+	if err != nil {
+		windows.CloseHandle(shared)
+		if errors.Is(err, errLockHeld) {
+			return nil, fmt.Errorf("%w: another live change held the sandbox beside %s until the wait ended: %w", ErrBusy, manifest, ctx.Err())
+		}
+		return nil, fmt.Errorf("sandbox: the live grant lock beside %s: %w", manifest, err)
+	}
+	return func() {
+		windows.CloseHandle(live)
+		windows.CloseHandle(shared)
+	}, nil
+}
+
+// RevokeLive takes one recorded grant back from a ready sandbox while
+// launches in it may be running (KIT-S8). Windows checks access at each
+// open, so a running process's next open of the path fails at once, with no
+// restart. It holds what GrantLive holds. expectedID names the grant by the
+// file identity recorded for it; it may not be empty. The manifest reads
+// PhaseRevoking before the first access list changes, and the revoke is
+// captured as Remove captures it: a crash leaves a manifest Remove restores
+// in full (KIT-S4). The path's access list and every one below it lose the
+// container's entries and keep every other entry, and the path's list is
+// compared with its snapshot (Removal.Changed names one someone else changed
+// since). The entry then leaves the manifest. A path no grant records is
+// ErrNotGranted. A revoke that cannot be exact is refused with no change: an
+// ancestor's Attributes entry, a grant that holds another recorded grant or
+// an Attributes entry, and a grant that lies in another recorded folder
+// grant, whose entries it inherits. The Attributes entries above the path
+// stay until the sandbox is removed; they let the container read a folder's
+// attributes and nothing more.
+func RevokeLive(manifest, path, expectedID string) (*Removal, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), editLockWait)
+	defer cancel()
+	return RevokeLiveContext(ctx, manifest, path, expectedID)
+}
+
+// RevokeLiveContext is RevokeLive with its locks and access list edits
+// waiting until ctx ends, at most 10 seconds for each edit. A lock still
+// held when ctx ends reads ErrBusy, and nothing changed.
+func RevokeLiveContext(ctx context.Context, manifest, path, expectedID string) (*Removal, error) {
+	if expectedID == "" {
+		return nil, errors.New("sandbox: recorded file identity required")
+	}
+	release, err := holdLive(ctx, manifest)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	disk, err := readManifestDisk(manifest)
+	if err != nil {
+		return nil, err
+	}
+	m := &disk.Manifest
+	if err := validateManifestAuthority(m); err != nil {
+		return nil, err
+	}
+	if m.Phase != PhaseReady || disk.TreeEdit != nil {
+		return nil, fmt.Errorf("%w (%s); the sandbox is restored at its next start", ErrBusy, m.Phase)
+	}
+	i := slices.IndexFunc(m.Grants, func(e Entry) bool { return e.ID == expectedID })
+	if i < 0 {
+		return nil, fmt.Errorf("%w: %s is not a grant of the profile %s", ErrNotGranted, path, m.Profile)
+	}
+	e := m.Grants[i]
+	if e.Access == Attributes {
+		return nil, fmt.Errorf("sandbox: %s is a folder above a granted folder; it is taken back when the sandbox is removed", e.Path)
+	}
+	for j, o := range m.Grants {
+		if j == i {
+			continue
+		}
+		if o.Tree && o.Access != Attributes {
+			if inside, err := identity.Within(e.Path, o.Path); err != nil {
+				return nil, err
+			} else if inside {
+				return nil, fmt.Errorf("sandbox: %s lies in the granted folder %s; it is taken back when the sandbox is removed", e.Path, o.Path)
+			}
+		}
+		if e.Tree {
+			if inside, err := identity.Within(o.Path, e.Path); err != nil {
+				return nil, err
+			} else if inside {
+				return nil, fmt.Errorf("sandbox: %s holds %s, which the sandbox also grants; it is taken back when the sandbox is removed", e.Path, o.Path)
+			}
+		}
+	}
+	sid, err := windows.StringToSid(m.SID)
+	if err != nil {
+		return nil, err
+	}
+	held, err := captureTree(e.Path, e.ID, e.Access, e.Tree, "revoke")
+	if err != nil {
+		return nil, err
+	}
+	m.Phase = PhaseRevoking
+	if err := writeManifestDisk(manifest, disk); err != nil {
+		held.close()
+		return nil, err
+	}
+	if err := step("revoking"); err != nil {
+		held.close()
+		return nil, err
+	}
+	out := &Removal{Profile: m.Profile, Revoked: []string{e.Path}}
+	disk.TreeEdit = held.plan
+	changed, err := editManifestTree(manifest, disk, sid, "revoke", held, editDeadlineOf(ctx))
+	out.Changed = append(out.Changed, changed...)
+	if err != nil {
+		return out, err
+	}
+	if err := step("revoked"); err != nil {
+		return out, err
+	}
+	after, err := snapshotID(e.Path, e.ID)
+	if err != nil {
+		return out, err
+	}
+	if same, err := sameSnapshot(e.Before, after, sid); err != nil {
+		return out, err
+	} else if !same && !slices.Contains(out.Changed, e.Path) {
+		out.Changed = append(out.Changed, e.Path)
+	}
+	if holders, err := Holders(e.Path, m.SID); err != nil {
+		return out, err
+	} else if len(holders) > 0 {
+		return out, fmt.Errorf("sandbox: %d paths below %s still name the container, first %s", len(holders), e.Path, holders[0])
+	}
+	m.Grants = slices.Delete(m.Grants, i, i+1)
+	m.Phase = PhaseReady
+	return out, writeManifestDisk(manifest, disk)
 }

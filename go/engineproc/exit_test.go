@@ -16,7 +16,7 @@ import (
 func TestExitIsOneLogRecord(t *testing.T) {
 	crash := Exit{Engine: "oa-torch-engine", Model: "hummingbird-xt-i2v", PID: 11932, Exit: supervision.Exit{
 		Code: 0xC0000005, Runtime: 75 * time.Second, PeakProcessMemory: 30 << 30, PeakJobMemory: 31 << 30,
-		ProcessMemoryLimit: 43 << 30, LimitEvidence: "job message", AbnormalExits: []int{11932}}}
+		ProcessMemoryLimit: 43 << 30, LimitEvidence: "job message", AbnormalExits: []int{11932}}, Output: "loading tensors\nCUDA error"}
 	var buf bytes.Buffer
 	crash.Log(slog.New(slog.NewJSONHandler(&buf, nil)))
 	var record map[string]any
@@ -26,7 +26,8 @@ func TestExitIsOneLogRecord(t *testing.T) {
 	want := map[string]any{"level": "WARN", "msg": "engine exit", "engine": "oa-torch-engine", "model": "hummingbird-xt-i2v",
 		"status": "0xC0000005 STATUS_ACCESS_VIOLATION", "crashed": true, "stopped": false, "memory_limit_hit": false,
 		"limit_evidence": "job message", "abnormal_exits": "11932", "runtime_ms": float64(75000),
-		"peak_process_memory": float64(30 << 30), "process_memory_limit": float64(43 << 30)}
+		"peak_process_memory": float64(30 << 30), "process_memory_limit": float64(43 << 30),
+		"crash.output.private": "loading tensors\nCUDA error"}
 	for k, v := range want {
 		if record[k] != v {
 			t.Fatalf("%s = %v, want %v (record %v)", k, record[k], v, record)
@@ -41,9 +42,9 @@ func TestExitIsOneLogRecord(t *testing.T) {
 	}
 
 	buf.Reset()
-	stop := Exit{Engine: "llama-server", Model: "tiny:1b", PID: 5, Exit: supervision.Exit{Code: 1, Stopped: true}, Provider: "modelhost"}
+	stop := Exit{Engine: "llama-server", Model: "tiny:1b", PID: 5, Exit: supervision.Exit{Code: 1, Stopped: true}, Provider: "modelhost", Output: "serving"}
 	stop.Log(slog.New(slog.NewJSONHandler(&buf, nil)))
-	if !strings.Contains(buf.String(), `"level":"INFO"`) || strings.Contains(buf.String(), `"status"`) ||
+	if !strings.Contains(buf.String(), `"level":"INFO"`) || strings.Contains(buf.String(), `"status"`) || strings.Contains(buf.String(), "crash.output") ||
 		!strings.Contains(stop.Line(), "stopped by modelhost") {
 		t.Fatalf("a stop read as %q / %q", buf.String(), stop.Line())
 	}

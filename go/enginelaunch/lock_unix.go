@@ -35,16 +35,14 @@ func (l *dirLock) release() error {
 	return err
 }
 
-// held reports whether a provider holds dir's held file.
-func held(dir string) bool {
+// held reports whether a provider holds dir's held file, or why that is unknown.
+func held(dir string) (bool, error) {
 	l, err := lockDir(dir)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return true
+		return true, nil
 	}
 	if err != nil {
-		return false
+		return false, err
 	}
-	//unchecked: the lock was taken only to learn nobody held it
-	l.release()
-	return false
+	return false, l.release()
 }

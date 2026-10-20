@@ -1,5 +1,7 @@
 # Provider kit
 
+*For authors of an OA provider for a local engine.*
+
 The provider kit is the code every OA provider of a local engine shares, so
 an engine kind is written once and supervised the same way everywhere. A
 provider adds its engine's launch, its pins and its protocol; the kit
@@ -7,19 +9,34 @@ supervises the process, refuses loads in one vocabulary, proves model files
 in place and runs video@1 operations. The rules are in
 [CONTRACT.md](CONTRACT.md) (page code `KIT`).
 
-Provider authors also keep its [reviewed engine bindings](CONTRACT.md#reviewed-engine-bindings):
-[llama.cpp](CONTRACT.md#llamacpp), [stable-diffusion.cpp](CONTRACT.md#stable-diffusioncpp),
-[whisper.cpp](CONTRACT.md#whispercpp), [Kokoros](CONTRACT.md#kokoros) and
-[platform video encoding](CONTRACT.md#video-encoding). These clauses retain their
-historical `INF-` rule IDs. The inference contract's former section addresses
-forward to this owner. Shared engine implementations use this module's Go packages.
-[The 0.8 migration guide](MIGRATING-0.8.md) maps every former providerhost path.
-
 **What's new here:** The model host and the PyTorch provider start, supervise
 and stop their engines with the same code: on Windows the engine runs in a job with a
 memory limit and ends as one process tree, every end leaves one exit record,
 and a model file is proved by size and SHA-256 where it lies and never
 copied.
+
+## Example
+
+```go
+proc, err := engineproc.Start(engineproc.Spec{Program: program, Args: args, Env: env,
+	Output: log, MemoryLimit: limit, Engine: "my-engine", Model: set, Provider: "myproviderd"})
+if err != nil {
+	return nil, err
+}
+owned := &engineproc.Owned{Name: set, Process: proc, ReadyWithin: 2 * time.Minute,
+	Probe: myProbe, Sockets: mySocketRule, SocketWord: "engine:network-socket"}
+// owned is the holder.Owned a holder.Component's Start returns.
+```
+
+[The independent image-provider example](go/examples/image-provider) composes
+the standard provider host with a one-pixel engine and an owned content store.
+
+Provider authors also keep its [reviewed engine bindings](CONTRACT.md#reviewed-engine-bindings):
+[llama.cpp](CONTRACT.md#llamacpp), [stable-diffusion.cpp](CONTRACT.md#stable-diffusioncpp),
+[whisper.cpp](CONTRACT.md#whispercpp), [Kokoros](CONTRACT.md#kokoros) and
+[platform video encoding](CONTRACT.md#video-encoding). Shared engine
+implementations use this module's Go packages.
+[The 0.8 migration guide](MIGRATING-0.8.md) maps the providerhost paths.
 
 | Package | What it owns |
 |---|---|
@@ -35,17 +52,6 @@ copied.
 Users: the model host (`abstraction-provider-modelhost`) and the PyTorch
 provider. A new provider composes the kit with `holder` (its card lease) and
 `gpufault.ForProvider` (its GPU fault handling).
-
-```go
-proc, err := engineproc.Start(engineproc.Spec{Program: program, Args: args, Env: env,
-	Output: log, MemoryLimit: limit, Engine: "my-engine", Model: set, Provider: "myproviderd"})
-if err != nil {
-	return nil, err
-}
-owned := &engineproc.Owned{Name: set, Process: proc, ReadyWithin: 2 * time.Minute,
-	Probe: myProbe, Sockets: mySocketRule, SocketWord: "engine:network-socket"}
-// owned is the holder.Owned a holder.Component's Start returns.
-```
 
 An engine that runs contained gets its sandbox from Setup once, and each
 launch checks it and starts inside it:
@@ -69,8 +75,7 @@ An application session uses `ApplicationProfileName` for its own `oa.app`
 profile. `ProfileSID` validates and derives its SID without creating a profile
 or granting access. A resource owner that obtained a human folder approval uses
 `Setup.GrantBound(grant, approvedFileKey)`; each opened ACL handle must still
-name that identity before any snapshot or grant. The ordinary engine `Grant`
-entrypoint and install-before-launch/shared-launch-lock lifecycle stay the same.
+name that identity before any snapshot or grant.
 `Modify` permits reading, running, creation, edits and deletion throughout a
 folder and its descendants. The application keeps its approval/effect record
 outside every guest-granted tree and removes its grants after confirmed exit.
@@ -83,6 +88,3 @@ execution. The standalone `cmd/modelpack` operator owns packing, inspection,
 verification, restoration and rate measurement. The runtime and Panel link no
 packing/NPU codec. Generic file proofs and holds are in facade `programfiles`;
 clean environments and path counting are in facade `supervision`.
-
-[The independent image-provider example](go/examples/image-provider) composes
-the standard provider host with a one-pixel engine and an owned content store.

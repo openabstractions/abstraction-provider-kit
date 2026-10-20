@@ -1,0 +1,24 @@
+{
+  "name": "@openabstractions/provider-engine",
+  "version": "0.0.0",
+  "description": "Generated JavaScript codecs for the engine package manifest, oa-engine.json.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/openabstractions/abstraction-provider-kit.git",
+    "directory": "javascript"
+  },
+  "homepage": "https://github.com/openabstractions/abstraction-provider-kit#readme",
+  "bugs": {
+    "url": "https://github.com/openabstractions/abstraction-provider-kit/issues"
+  },
+  "type": "module",
+  "types": "./js/abstraction/provider/engine/index.d.mts",
+  "exports": {".": {"types": "./js/abstraction/provider/engine/index.d.mts", "default": "./js/abstraction/provider/engine/index.mjs"}},
+  "files": [
+    "js"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

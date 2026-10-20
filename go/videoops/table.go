@@ -30,6 +30,7 @@ import (
 	"github.com/openabstractions/abstraction-resource/go/gpufault"
 	"github.com/openabstractions/abstraction-resource/go/holder"
 	storage "github.com/openabstractions/abstraction-storage/go"
+	"github.com/openabstractions/abstraction-storage/go/blob"
 )
 
 const (
@@ -301,10 +302,7 @@ func (t *Table) Start(ctx context.Context, caller inference.Subject, request wir
 	t.ops[id], t.byRequest[key] = op, id
 	t.queue = append(t.queue, op)
 	t.mu.Unlock()
-	select {
-	case t.wake <- struct{}{}:
-	default:
-	}
+	t.wakeWorker()
 	return t.admitted(id)
 }
 
@@ -525,20 +523,36 @@ func (t *Table) end(op *Op, state wire.VideoState, reason string) {
 	}
 	op.state, op.reason, op.ended = state, reason, t.opts.Now()
 	op.params.InitImage = nil
+	t.wakeWorker()
+}
+
+func (t *Table) wakeWorker() {
+	select {
+	case t.wake <- struct{}{}:
+	default:
+	}
 }
 
 // sweep retires operations ended longer than the retention ago, with their
-// request ids and their results in the store; t.mu is held.
-func (t *Table) sweep() {
+// request ids and their results in the store, and returns the first actual
+// retention deadline still outstanding. The caller holds t.mu.
+func (t *Table) sweep() time.Time {
 	now := t.opts.Now()
 	live := map[string]bool{}
 	var retired []*Op
+	var next time.Time
 	for id, op := range t.ops {
-		if !op.ended.IsZero() && now.Sub(op.ended) >= t.opts.Retention {
-			retired = append(retired, op)
-			delete(t.ops, id)
-			delete(t.byRequest, op.program+"\x00"+op.requestID)
-			continue
+		if !op.ended.IsZero() {
+			deadline := op.ended.Add(t.opts.Retention)
+			if !now.Before(deadline) {
+				retired = append(retired, op)
+				delete(t.ops, id)
+				delete(t.byRequest, op.program+"\x00"+op.requestID)
+				continue
+			}
+			if next.IsZero() || deadline.Before(next) {
+				next = deadline
+			}
 		}
 		if op.delivery != nil {
 			live[op.delivery.Digest] = true
@@ -553,19 +567,21 @@ func (t *Table) sweep() {
 			os.Remove(t.opts.Store.Path(ref))
 		}
 	}
+	return next
 }
 
 // work runs queued operations in order until the table closes.
 func (t *Table) work() {
 	defer t.stopped.Done()
-	sweep := time.NewTicker(time.Minute)
-	defer sweep.Stop()
 	for {
 		t.mu.Lock()
 		var op *Op
+		var next time.Time
 		if len(t.queue) > 0 {
 			op, t.queue = t.queue[0], t.queue[1:]
 			t.running = op
+		} else {
+			next = t.sweep()
 		}
 		t.mu.Unlock()
 		if op != nil {
@@ -575,14 +591,24 @@ func (t *Table) work() {
 			t.mu.Unlock()
 			continue
 		}
+		var deadline <-chan time.Time
+		var timer *time.Timer
+		if !next.IsZero() {
+			timer = time.NewTimer(max(0, next.Sub(t.opts.Now())))
+			deadline = timer.C
+		}
+		stopping := false
 		select {
 		case <-t.done:
-			return
+			stopping = true
 		case <-t.wake:
-		case <-sweep.C:
-			t.mu.Lock()
-			t.sweep()
-			t.mu.Unlock()
+		case <-deadline:
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		if stopping {
+			return
 		}
 	}
 }
@@ -673,11 +699,10 @@ const GPUWait = time.Second
 // quarantined or known-bad request, or a cancel (RES-G3..RES-G5). It returns
 // "" once op may run.
 //
-// The wait lasts at most ctx's deadline, or GPUWaitBound when it has none;
-// at the bound op ends with the guard's word, gpu:standby while the PC sleeps.
+// The wait lasts as long as ctx: its deadline, or its cancel when it has
+// none. When ctx ends, op ends with the guard's word, gpu:standby while the
+// PC sleeps.
 func (t *Table) admitGPU(ctx context.Context, gpu *gpufault.Guard, op *Op) string {
-	bound := time.NewTimer(GPUWaitBound)
-	defer bound.Stop()
 	for {
 		err := gpu.AdmitRequest(ctx, op.fp)
 		var refused *gpufault.Refusal
@@ -691,19 +716,12 @@ func (t *Table) admitGPU(ctx context.Context, gpu *gpufault.Guard, op *Op) strin
 		timer := time.NewTimer(GPUWait)
 		select {
 		case <-timer.C:
-		case <-bound.C:
-			timer.Stop()
-			return refused.Word
 		case <-ctx.Done():
 			timer.Stop()
 			return refused.Word
 		}
 	}
 }
-
-// GPUWaitBound is the longest a queued video without its own deadline waits
-// for the GPU to come back from standby or a reset.
-var GPUWaitBound = 2 * time.Minute
 
 // Lost is the word a video whose engine went away fails with: gpu:reset when
 // a driver reset is recorded within the Guard's window of the loss, which
@@ -722,15 +740,9 @@ func (t *Table) Lost(ctx context.Context, op *Op) string {
 
 // Keep places data in the store under digest unless it is there.
 func (t *Table) Keep(digest string, data []byte) error {
-	if _, ok := t.opts.Store.Find(digest); ok {
-		return nil
-	}
-	ref, err := t.opts.Store.Place(digest, int64(len(data)))
-	if err != nil {
+	_, err := blob.Put(context.Background(), t.opts.Store, digest, int64(len(data)), func(w io.Writer) error {
+		_, err := w.Write(data)
 		return err
-	}
-	if err := os.WriteFile(t.opts.Store.Path(ref), data, 0o600); err != nil {
-		return err
-	}
-	return t.opts.Store.Commit(ref)
+	})
+	return err
 }

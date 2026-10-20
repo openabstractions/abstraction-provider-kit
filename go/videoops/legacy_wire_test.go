@@ -75,7 +75,12 @@ func TestNativeVideoLoadingObservationKeepsLegacyWire(t *testing.T) {
 	}
 	defer leaf.Close()
 	endpoint := listen.Endpoint(fmt.Sprintf("video-wire-%d-%d", os.Getpid(), legacyVideoEndpointSequence.Add(1)))
-	server, err := service.ListenDesignatedLeaf(endpoint, leaf, inference.ExecutionLocal, program)
+	leafDone, err := listen.UseTestRuntimeLeaf(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leafDone()
+	server, err := service.ListenDesignatedLeaf(leaf, inference.ExecutionLocal, program)
 	if err != nil {
 		t.Fatal(err)
 	}

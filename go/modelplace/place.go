@@ -47,7 +47,10 @@ type File struct {
 	GitBlobSHA1 string
 	// Source is where the publisher serves it, at Revision.
 	Source, Revision string
-	License          string
+	// SourcePath is the file's slash path in Source at Revision; empty is
+	// its last locator.
+	SourcePath string
+	License    string
 	// Locators are slash-separated paths, relative to a store or folder,
 	// under which an application is known to keep this file. A search tries
 	// them beside Name; every candidate is still proved by its digest.

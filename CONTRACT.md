@@ -23,17 +23,18 @@ engine is a direct child and a memory limit is refused.
 
 ## [KIT-P2] The engine's log
 
-An engine's output MUST be kept only in a log of the provider's private
-state, bounded per file with one earlier file kept. It carries prompts and
-request bodies and MUST NOT reach a caller.
+An engine's output MUST reach the logging service only as records of the
+provider that launched it, one per line, the line under the `output.private`
+key (logging LOG-P12). It carries prompts and request bodies and MUST NOT
+reach a caller. The provider keeps no engine output file.
 
 ## [KIT-P3] One exit record per end
 
 Every end of an engine MUST produce one exit record naming the engine, the
 model it was started for, its process id and what its supervisor saw: the
 code or signal, the run time, the memory peaks and whether the job's limit
-refused an allocation. The record goes to the provider's exit hook and, when
-the provider owns the stream, as the last line of the engine's log.
+refused an allocation. The record goes to the provider's exit hook after the
+engine's last output record.
 
 ## [KIT-P4] The device-lost line
 
@@ -47,13 +48,54 @@ fault handling (resource CONTRACT.md RES-G1).
 
 `engineproc.Owned` is a `holder.Owned`: its readiness is the engine's own
 probe within the provider's budget, then the engine's socket rule (inference
-INF-EL2). The socket rule is checked again every watch interval while the
-engine runs; a broken rule stops this engine by its own process. A server on
+INF-EL2). For an engine the kernel denies the network (KIT-P7) the rule is
+read once at readiness, a diagnostic: tables it could not read
+(`enginelaunch.ErrSocketsUnread`) go to the provider's report, and a socket
+it finds refuses readiness. Any other engine is sampled: the rule refuses at
+readiness and is checked again every watch interval while the engine runs,
+a broken rule stops this engine by its own process, and the report names
+`Owned.Sampled`, the recorded reason it runs without the deny. A server on
 the engine's socket outside its tree refuses readiness with `engine:peer`.
 A probe whose every connect for `UnreachableFor` (3 s) failed with an
 error a starting engine never gives (enginehttp `ErrEngineUnreachable`, inference
 INF-EL2) refuses readiness with `engine:unreachable`, naming the system
 error, instead of waiting out the provider's budget.
+
+## [KIT-P7] The kernel denies an engine the network
+
+An engine started with `Spec.DenyNetwork`, or in an AppContainer, runs where
+the kernel refuses every network socket it or a child opens, and
+`Process.NetworkDenied` reports it:
+
+- **Windows:** the engine's AppContainer, which has no network capability
+  (KIT-S1). A TCP connect or UDP send fails in the call; a TCP listener the
+  engine opens answers nobody outside the container, whose loopback isolation
+  drops every connect to it. `DenyNetwork` without `Container` is refused.
+- **Linux:** its own user and network namespace. The network namespace holds
+  a loopback interface that is down and no other interface: a connect fails
+  in the call, and a TCP listener the engine opens binds a loopback no other
+  namespace shares, so nothing reaches it. The user namespace maps this
+  account's user and group ids onto themselves alone, and the engine keeps
+  its supplementary groups, the ones `/dev/dri` and `/dev/kfd` admit.
+- **macOS:** `sandbox-exec` with a profile that allows everything but
+  `network*`, and allows `network*` on AF_UNIX sockets: a connect and a TCP
+  bind fail in the call (`EPERM`).
+
+AF_UNIX path sockets and handles the engine inherits cross the deny. A
+kernel that refuses the deny fails the start with `ErrNetworkDeny`; the
+engine never starts without it instead. A provider that starts an engine
+without the deny records why, in its log and in `Owned.Sampled`, and keeps
+the sampled socket rule (KIT-P5). A `loopback` engine keeps it until design
+C's machine service installs the Windows Filtering Platform filter keyed to
+its box SID (ruling 49.3); that service does not exist yet. On Linux and
+macOS the deny covers sockets on the network alone: AF_UNIX path sockets
+(the session bus, systemd-resolved, a docker socket) and, on macOS, mach
+services still reach programs outside it. No engine is pinned there today;
+a provider pins one only after closing those paths (a mount namespace or
+Landlock on Linux, an allowlist of mach services on macOS). Tests:
+`TestTheKernelDeniesAnEngineTheNetwork` (Linux, macOS),
+`TestContainedEngineBoundaries` (Windows),
+`TestOwnedReadsADeniedEnginesSocketsOnceAtReadiness`.
 
 ## [KIT-P6] A stop targets one process
 
@@ -75,9 +117,8 @@ An engine kind's profile is `oa.engine.<provider>.<kind>`, with `.<label>`
 after it for a second installation of the same kind; each part is lower-case
 letters, digits and hyphens, and the name is at most 64 characters. The
 container has no network capability: no `internetClient`,
-`internetClientServer` or `privateNetworkClientServer`. Its one capability is
-the facade's `ContainerCapabilitySID` (FAC-P3, a TEMPORARY EXCEPTION, KIT-S7),
-which reaches only what an access list names it for. LPAC, which also refuses `socket()` itself, is
+`internetClientServer` or `privateNetworkClientServer`, and an engine's
+container carries no capability at all (FAC-P3). LPAC, which also refuses `socket()` itself, is
 not used: an engine whose libraries import asyncio, as PyTorch's do, cannot
 start there.
 
@@ -100,6 +141,58 @@ package imported inside the container needs it. A path already recorded is grant
 update put in a granted folder carry the grant; its snapshot stays the first
 install's, and a grant only widens. `Commit` records the phase `ready`. A
 launch never grants.
+
+A file below a `rwd` or `rxa` grant that has more than one name (a hard
+link) shares its access list with its other names, which may lie outside
+the grant, in a package cache or OA's job store. It is given `rx` alone, its
+earlier entries for the container replaced, so the container reads it and
+never changes it. The link count is read when the grant applies: a second
+name made later, outside the box, shares the entry until the grant is
+revoked.
+
+A link below a folder grant is granted and revoked as itself and never
+followed. A link is a reparse point whose tag is a name surrogate: a
+symbolic link, a junction, a volume mount point. It may be one the person
+made, such as the junctions in a pnpm project's `node_modules`, or one the
+container made in a folder it may change. Its own access list is read and
+written through a handle opened on the link (`FILE_FLAG_OPEN_REPARSE_POINT`),
+every folder above it within the grant is a plain folder, and its own file
+identity binds the edit. The walk does not descend into it, so the folder or
+file it names receives nothing from the grant and loses nothing at the
+revoke. Every other reparse point (a cloud placeholder, a deduplicated file,
+a third party's tag, an AF_UNIX socket) is the object itself, whatever mode
+Go reports for it: the walk lists each folder through a handle opened on the
+folder itself and reads each object's identity from its own handle, so a
+folder carrying a tag no filter handles is entered and restored like any
+other. Every object below the grant is opened by its literal name (the `\\?\`
+form): a name Win32 would rewrite on a plain path, such as `x.`, `x `, `...`
+or `NUL`, which a box can make, is that object, and a path past 260 characters
+is reached whatever the machine's long-path setting. The strict local-path
+check applies to the grant itself; below it, the drive is checked and a data
+stream refused. Windows lets a boxed program put such a tag only on an empty folder
+and lets nothing into the folder afterwards, made or moved there (measured).
+A link cannot extend a grant beyond the granted tree, and no reparse point
+made after the grant can stop a later revoke or install.
+
+Other sandboxes of the account edit the same objects: two boxes given one
+folder, a box whose grant lies in another's, two launches granted one store
+file. Each object of a grant or a revoke is edited under its edit lock
+(KIT-S7), one lock at a time: its list is read again under the lock, only
+this container's entries change, and the list is written and read back
+before the lock is let go. An entry of another app container that was
+written or taken away since the capture stays as it was left. Windows
+rewrites a list in the protected explicit form, every entry kept, when an
+inheritable entry of its legacy parent changes, one whose list lacks the
+auto-inherited flag; such a list gets its captured form back. Any other
+change since the capture refuses a grant; a revoke keeps it and names the
+path in `Removal.Changed`. The waits for the locks of one grant, one live
+revoke or one removal end as KIT-S7 says. A wait that ends returns `ErrBusy`
+with that object unwritten; the captured edit stays in the manifest, and the
+next `Setup` or `Remove` finishes it. Tests:
+`TestConcurrentTreeEditsKeepEachOthersEntries`,
+`TestARevokedModifyEntryStaysRevoked`,
+`TestATreeEditKeepsAnotherSandboxsEntryAndRefusesOtherChanges`,
+`TestABusyTreeEditEndsAndIsFinishedLater`, `TestReshapedKeepsTheCapturedForm`.
 
 ## [KIT-S3] A launch checks the sandbox and holds it
 
@@ -126,8 +219,9 @@ entry for the container on each recorded path, applied or not, including
 nested grants in either order. After all revokes, it compares each
 access list with its snapshot (`Removal.Changed` names a list someone else
 changed since), confirms no path at or below a recorded one still names the
-container, deletes the profile, and deletes the manifest and its lock. It
-refuses while an engine runs (`ErrInUse`).
+container, deletes the profile, and deletes the manifest and its lock. A link
+or junction below a recorded path is revoked and confirmed by its own access
+list, as KIT-S2 grants it. It refuses while an engine runs (`ErrInUse`).
 A recorded grant path that has disappeared is unresolved: a rename could
 have moved its original ACE outside the recorded tree. Removal retains the
 manifest and profile until that path is restored for checked revocation.
@@ -139,14 +233,21 @@ An install stopped after any step, as a crash stops it, leaves the phase
 touched, so `Remove` takes it all back. `Profiles(prefix)` lists the profiles
 the system records for this account, a left one included.
 
+A grant may name one file; it applies to that file alone and its removal
+restores that file's access list (`TestAFileGrantIsAppliedCheckedAndRemoved`).
+
 ## [KIT-S6] Files outside the grants are lent, never granted by a launch
 
 A provider gives a contained engine a file it may not open by path, such as a
 model the person adopted in place, by `engineproc.Process.Lend`: a read-only
 handle duplicated into the running engine (facade FAC-P4), which reads the
-bytes through it and cannot write them. Outside Windows every call of
-`sandbox` is refused (`ErrUnsupported`) and `engineproc.Start` refuses a
-container.
+bytes through it and cannot write them. An engine that reads a file only by
+path, such as llama-server's model and projector, gets a sandbox of its own
+for that launch set, made by Setup's rules (KIT-S2) at the set's first
+launch from the files the provider resolved in its own declaration
+(modelhost MODELHOST-L7); a path a caller names is never granted. Outside
+Windows every call of `sandbox` is refused (`ErrUnsupported`) and
+`engineproc.Start` refuses a container.
 
 ## [KIT-S7] Ancestors get attributes, never contents
 
@@ -156,7 +257,7 @@ as a non-inherited entry; a grant on the parent does not give it.
 `Setup.GrantAncestorAttributes`, called after every `Grant`, takes each folder
 above a granted path that no folder grant covers, once by file identity. A
 folder the container already reaches (its own SID, ALL APPLICATION PACKAGES or
-the facade's `ContainerCapabilitySID`) is left alone. A folder whose access
+a capability the caller names to `GrantAncestorAttributes`) is left alone. A folder whose access
 list this account controls, as owner or by its own entry with `WRITE_DAC`, is
 recorded in the manifest with its snapshot, access `sa`, before it gets one
 allowed entry with no inheritance flag, placed after the explicit entries.
@@ -166,15 +267,61 @@ handle bound to the recorded file identity and `SetKernelObjectSecurity`,
 which changes that object alone, keeping the list's protected and
 auto-inherited flags; `SetSecurityInfo`, `SetNamedSecurityInfo` and icacls
 re-propagate inheritance below the folder and are never used for it.
+Every sandbox of the account shares these folders. Each edit reads the
+list, changes its own entries, writes it and reads it back while it holds
+the folder's edit lock: a mutex named by the folder's file identity in a
+private namespace whose boundary is the account's SID at medium integrity.
+Another account, a low-integrity process and an app container can neither
+create nor open it. An edit holds one lock at a time. The edits of one
+grant or one removal, ancestor and tree edits alike (KIT-S2), wait for their
+locks until one deadline 10 seconds after it starts, or one second after a
+wait starts when that is later, and an edit whose wait ends writes nothing
+and returns `ErrBusy`. A holder that exits passes the lock on. The locks serialize the
+account's own processes: a folder another account also controls is edited
+by that account under its own locks, and an OA copy older than the locks
+takes none. A medium-integrity process of the account, which may rewrite
+the list itself, can hold a lock until each wait ends.
 `Prepare` checks the entry, and `Remove` takes it back the same way, after a
 crash too, and compares the folder's own list with its snapshot.
 
-TEMPORARY EXCEPTION (owner, 2026-10-06): the per-machine installer gives
-`ContainerCapabilitySID` the same entry on the system drive's root and the
-profiles folder (`AttributeRoots`, `GrantRootAttributes`), and its removal
-takes exactly that entry back (`RevokeRootAttributes`). Both go, with the
-capability, once the application that needs them resolves its folders
-natively in a released, pinned version.
+**The root entry is one declared app's (ruling 49 item 1).** The system
+drive's root and the profiles folder (`AttributeRoots`) are controlled by an
+administrator alone. A box whose declaration carries the
+`ancestor-attributes` widening (KIT-B3) carries its app's capability, the
+facade's `supervision.AppCapabilitySID(app)`, which Windows derives from the
+name `openabstractions.app.<app>`; every other container carries none
+(FAC-P3).
+The per-machine install gives each declared app's capability the same
+Attributes entry on both folders (`GrantRootAttributes`), and its removal
+takes exactly those entries back by SID, rights and flags
+(`RevokeRootAttributes`). `roots_windows.go` is the one writer of these
+entries: serve's `host sandbox-roots` and the installer reach it through
+those two functions, and `scripts/sandbox_capability_sites.py` refuses any
+other file than these two and the facade's `supervision/process.go` that
+names an app capability's name or the capability every container carried
+before 0.9.0. Both functions refuse a token without administrator rights
+before they make or write anything. A machine record, `roots.json` in the
+machine sandbox folder (KIT-S9), lists each capability whose entry an install
+wrote; `GrantRootAttributes` records the SIDs before it writes any entry.
+`GrantRootAttributes` first takes back the entry of every capability the
+record lists and no declaration names, and the entry of the capability every
+container carried before 0.9.0. A record that cannot be read is replaced,
+and every exact root entry of a derived capability on either folder counts as
+recorded. A revoke that fails returns an error naming the folder and the SID,
+and the record keeps that SID, so the next install removes the entry. Removing the root entry altogether, once the upstream
+fixes are released and pinned, stays in 0.10.0. Tests:
+`TestRootAttributesOnAFolder`,
+`TestRootEntriesFollowTheDeclarationsAndRepairAFailedRevoke`,
+`TestABoxReadsARootOnlyThroughItsDeclaredCapability` (a contained start
+reads a stand-in root through its declared capability; without it, or with
+a fresh capability, it reads neither the stand-in nor the system drive's
+root nor the profiles folder).
+
+The fixed OpenCode profile retires: the first workspace box of OpenCode
+removes it (KIT-S5). Its removal restores every access list the profile's
+manifest recorded and deletes the profile, and the runtime admits it on no
+endpoint (box admission ruling of 2026-11-23, §1). Test (serve):
+`TestOpenCodeRunsInItsWorkspaceBoxAndGetsASecondFolderLive`.
 
 Tests: `TestAncestorAttributesWithAFakeWriter`,
 `TestReadExecuteAttributesAccess`, `TestReadExecuteAttributesGrantWithAFakeWriter`,
@@ -182,12 +329,18 @@ Tests: `TestAncestorAttributesWithAFakeWriter`,
 `TestAncestorAttributesRefuseAForeignEntry`, `TestAttributeEntryText`,
 `TestAttributeJudgements`, `TestAncestorAttributesOnARealTree` (a stale
 sibling stays stale under the non-propagating writer and is rewritten by
-`SetSecurityInfo`), `TestRootAttributesOnAFolder`.
+`SetSecurityInfo`), `TestRootAttributesOnAFolder`,
+`TestConcurrentLiveGrantsKeepEachOthersAncestorEntries`,
+`TestALowIntegrityProcessCannotHoldAnEditLock`,
+`TestAnEditLockWaitsForItsHolderAndEnds`,
+`TestAnEditLockOfAnExitedHolderPassesOn`.
 
 Tests: `TestProfileName`, `TestInstallLaunchRemove`,
 `TestAnUpdateGrantsWhatItMovedIn`, `TestSetupAndLaunchesExcludeEachOther`,
 `TestAStoppedInstallIsRemoved`, `TestAMissingGrantOrProfileRefusesTheLaunch`,
-`TestAGrantRefusesALink`, `TestContainedEngineBoundaries` (nothing the
+`TestAGrantRefusesALink`, `TestAGrantTreeNeverFollowsALink`,
+`TestALinkSwappedIntoACapturedTreeIsRefused`, `TestOddNamesBelowAGrantAreRestored`,
+`TestContainedEngineBoundaries` (nothing the
 engine or its child sends reaches the test's loopback TCP listener or UDP
 receiver; with `OA_PROVIDER_KIT_OUTSIDE_ADDRESS` naming an address off the
 machine, TCP to it, DNS and UDP are blocked too; the state folder written, Documents and an
@@ -195,6 +348,416 @@ ungranted file denied, an OA pipe that admits the container answers, a lent
 handle reads and does not write), `TestContainedLaunchCost`,
 `TestAStopMidLaunchLeavesTheSandboxWhole`.
 
+## [KIT-S9] Every account's sandboxes are recorded for the machine's removal
+
+On a per-machine install the machine sandbox folder,
+`%ProgramData%\abstraction\sandbox`, holds the machine-level records of OA's
+sandboxes. `GrantRootAttributes` creates it with an access list that gives
+SYSTEM and Administrators control and Users read, and its `accounts` folder,
+in which Users may only create a folder, which its creator owns and controls
+alone. Its parent, which the installer's upgrade records share, is refused
+when something other than SYSTEM or Administrators owns it. A sandbox or
+accounts folder another account made, or a link in its place, is moved aside
+to `<name>.untrusted-<time>` and made again, and so is every entry of the
+accounts folder whose owner is not the account its name starts with; one
+that account keeps from being renamed stays, with a line in the `notes`
+that `GrantRootAttributes` and `RevokeRootAttributes` return (the
+installer's program records each in `installer-actions.txt`), and fails no
+install. `Begin`, before it changes
+anything, lists its manifest in `accounts\<account SID>\manifests.json`,
+which only that account writes; a manifest that no longer exists leaves the
+list. When another account made a folder of that name first, the record
+lives under the next of `<account SID>.1` to `.8` the account owns; with
+every name taken, `Begin` writes one line to standard error and goes on
+unrecorded, and the next install moves those folders aside. With no
+`accounts` folder, a per-user install's case, or one that SYSTEM or
+Administrators do not own, `Begin` records nothing.
+
+`SweepAccounts`, which an elevated removal of OA runs, reads every account's
+list, naming an account by its folder's owner. For each listed manifest it
+derives the container SID from the manifest's profile name, which must be an
+OA profile's, and removes every entry naming that SID, explicit or
+inherited, from each recorded path, each captured tree object and everything
+below a folder grant. It follows no link, adds no entry, restores no
+snapshot and propagates nothing, so a forged list or manifest only takes
+access away from an OA sandbox. It enables the backup and restore privileges
+its token holds. Input an account controls that the sweep cannot use is
+skipped and named, and stops nothing: a folder whose owner is not the
+account it is named for, a record or manifest that cannot be read or is not
+one, a manifest whose recorded SID is not its profile's, a path that is not
+local, an object it cannot find, open or read, and more than 4096 manifests
+or paths. A folder grant on a drive root
+or the profiles folder has only its own list narrowed. A refusal says
+nothing of what a manifest holds. A path that is gone is passed over. The
+returned error names each object whose list named the container and could
+not be written, or still names it after the write. Each account's AppContainer
+profiles stay in that account's own registry and profile folder, and the
+records stay for a removal that rolls back. A successful machine removal
+deletes the machine sandbox folder at commit. Each account's profiles stay
+with that account until its own removal. `SweepManifest` is the same
+narrowing for one manifest of the caller's own: `service remove-sandboxes`
+falls back to it when a manifest's snapshots cannot be restored; what it
+skips, such as a manifest a crash left unreadable, is printed, and only an
+access list that still names the container fails the removal. Tests:
+`TestSweepTakesBackEveryRecordedSandbox` (a file created inside a folder
+grant after the grant is narrowed too, a granted ancestor returns to its
+snapshot, and the account's own `Remove` still deletes the profile),
+`TestSweepSkipsWhatAnAccountForged`,
+`TestAnAccountWhoseNameIsTakenRecordsUnderAnother`,
+`TestAMachineFolderAnotherAccountMadeRecordsNothing`,
+`TestAForeignAccountFolderIsMovedAsideAtInstall`,
+`TestAHeldForeignAccountFolderStaysAndFailsNoInstall`,
+`TestNoMachineFolderRecordsNothing`,
+`TestRemoveMachineRecordsDeletesTheFolderAndNoLinkTarget`,
+`TestRemoveMachineRecordsRefusesAForeignParentAndNamesWhatStays`,
+`TestRemoveMachineRecordsDeletesAFolderAnotherAccountOwns` (elevated).
+
+## [KIT-S8] A live grant applies while the container runs
+
+`GrantLive(manifest, grant, expectedID)` adds one grant to a sandbox whose
+phase is ready while launches in it may be running. Windows checks access at
+each open, so a running process opens the path at once, with no restart
+(sandboxing ruling A3). It holds the sandbox's lock shared, as a launch does,
+which keeps `Begin` and `Remove` out, and a second lock beside the manifest
+(`.live`) alone, which keeps another live grant out (`ErrBusy`). It refuses
+an empty `expectedID` and a path whose file identity differs from it, a
+sandbox that is not ready or carries an unfinished tree edit (`ErrBusy`),
+a missing profile (`ErrNotInstalled`), and a path that already holds an
+ancestor's Attributes entry (KIT-S7), which the next `Setup` grants. The
+manifest reads `granting` from before the first change until the grant and
+the ancestor entries it needs are applied; the entry and its snapshot are
+recorded before the access list changes, exactly as `Setup.Grant` records
+them (KIT-S2). A `Prepare` refuses a `granting` sandbox (`ErrBusy`); `Remove`
+restores it in full, after a crash too (KIT-S4). A refusal that changed no
+access list returns the phase to ready.
+
+Both locks are `LockFileEx` byte-range locks on the lock files, shared for a
+launch and a live change and exclusive for `Begin`, `Remove` and the `.live`
+lock, so a holder that ends releases them and a waiter can be woken.
+`GrantLiveContext(ctx, manifest, grant, expectedID)` and
+`RevokeLiveContext(ctx, manifest, path, expectedID)` wait for both locks
+with an overlapped request that `CancelIoEx` ends when `ctx` ends, which
+reads `ErrBusy` with nothing changed, and their access list edits wait for
+their edit locks (KIT-S7) until `ctx`'s deadline at the latest. `GrantLive`
+and `RevokeLive` call them with a 10-second context. `Begin`, `Remove` and
+`Prepare` take their lock without waiting, as before: a lock another
+process holds reads `ErrInUse` for `Begin` and `Remove` and `ErrBusy` for
+`Prepare`.
+
+`RevokeLive(manifest, path, expectedID)` takes one recorded grant back from a
+ready sandbox the same way: it holds the same two locks, and a running
+process's next open of the path fails at once, with no restart. `expectedID`
+is the file identity the grant recorded and may not be empty; a path no
+grant records is `ErrNotGranted`. It refuses with no change a revoke that
+cannot be exact: an ancestor's Attributes entry (KIT-S7), a grant that holds
+another recorded grant or an Attributes entry, and a grant that lies in
+another recorded folder grant, whose entries it inherits. The manifest reads
+`revoking` before the first access list changes, and the revoke is captured
+as `Remove` captures it, so `Prepare` refuses a `revoking` sandbox
+(`ErrBusy`) and `Remove` restores it in full, after a crash too (KIT-S4).
+The path and everything below it lose the container's entries and keep every
+other entry; the path's list is compared with its snapshot
+(`Removal.Changed` names one someone else changed since), no path below may
+still name the container, and the entry leaves the manifest. The
+Attributes entries above the path stay until the sandbox is removed; they
+let the container read a folder's attributes and nothing more.
+
+Tests: `TestGrantLiveWhileLaunched`, `TestAStoppedLiveGrantIsRestored`,
+`TestRevokeLiveWhileLaunched`, `TestAStoppedLiveRevokeIsRestored`,
+`TestConcurrentLiveGrantsKeepEachOthersAncestorEntries`,
+`TestBoxRuntime`, `TestRemoveFolderWhileRunning`.
+
+## The application box
+
+`box` runs an application inside its box: one AppContainer per app and
+workspace (sandboxing rulings A1, A2, A3), started on request by
+`openabstractions run`. It uses `sandbox` for every effect on the machine and
+the facade's supervision for the process (FAC-P3). Boxes run on Windows; on
+every other platform each call returns `sandbox.ErrUnsupported`.
+
+## [KIT-B1] One box per app and workspace
+
+`Locate(root, app, workspace)` names a box with no effect. `app` is 1 to 40
+lower-case ASCII letters, digits and hyphens, not starting with a hyphen
+(`identity.ValidBoxApp`). The workspace is an existing local folder that is no
+link; its id is the first 16 lower-case hex digits of SHA-256 over
+`oa.box.workspace`, a NUL and the folder's file identity (`identity.FileKey`),
+so a renamed folder is the same box. The profile is
+`oa.app.<app>.<workspace id>` and the rights subject `box:<app>/<workspace id>`
+(identity ID-O1). The box's record (`box.json`), kit manifest and locks live
+in `root\<app>\<workspace id>`; the box is never given that folder. `Open`
+takes the box's session lock alone: a second session of a running box is
+refused with `ErrRunning`. `root` is created private to the account when it is
+absent and is never judged afterwards, since a running box's ancestor entry
+(KIT-S7) stands on it.
+
+## [KIT-B2] What a box is never given
+
+A workspace, a folder the program runs from and every granted folder is
+refused (`ErrWorkspace`) when it is a drive root, the person's home folder,
+or a folder that holds, is or lies in a protected path. The protected paths
+are the box root, each path the caller adds (`openabstractions run` adds the
+runtime's state, OA's whole data folder and its own program's folder), and
+the person's key, credential and browser folders: `.ssh`, `.gnupg`, `.aws`,
+`.azure`, `.kube`, `.docker`, `.config`, `.git-credentials`, `.netrc`,
+`.npmrc`, `.pypirc`, `.claude`, `.claude.json`, `.codex`, `.cargo`,
+`.huggingface` and `.cache` in the home folder, the Windows credential,
+protect, crypto, certificate and token broker folders, the per-app
+`Packages` folder, the gcloud, GitHub CLI, 1Password, Bitwarden and KeePass
+folders, and the Chrome, Edge, Brave, Chromium, Vivaldi, Firefox and Opera
+profile roots. A grant that changes files (the workspace, a modify grant) is
+also refused in the Windows folder, Program Files, ProgramData and the
+account's `Programs` and `WindowsApps` folders, and when it is or holds a
+folder on the program search path (`PATH`), existing or not: programs there
+run outside the box. It is also refused when it is, holds or lies in the
+account's Start menu (`Microsoft\Windows\Start Menu` under each roaming data
+folder): Windows runs its `Startup` folder's programs at sign-in, and its
+shortcuts start what the person opens there. It is also refused when it is,
+holds or lies in a PowerShell profile folder, `WindowsPowerShell` or
+`PowerShell` in the account's Documents folder (under the recorded profile and
+where the known folder puts it): PowerShell runs its profile scripts as the
+person at every start (box files ruling of 2026-11-23). A read-execute grant
+may read them. The folders given to a box are the box's to change, with the
+files the person later runs from them, such as a project's git hooks and
+build scripts; 0.9.0 states this as a known limit. A
+protected path that does not exist yet is compared by its spelling, ignoring
+case. Every folder above comes from what the operating system records,
+never from the starter's environment: the home folder is the profile list's
+(`layout.AccountHome`), the data folders are `AppData\Roaming` and
+`AppData\Local` under it and the account's RoamingAppData and LocalAppData
+known folders, the Windows folder is the one the kernel reports, Program
+Files, Program Files (x86) and ProgramData are the machine's registry
+records, and the program search path is the environment's `PATH` together
+with the machine's and the account's recorded `Path` (`layout.AccountSearchPath`).
+A recorded folder that cannot be read refuses the grant. A forged
+`USERPROFILE`, `HOME`, `LOCALAPPDATA`, `APPDATA`, `ProgramFiles` or `PATH`
+moves no boundary. An elevated account starts no box and grants nothing to one: its
+grants could reach programs that run with administrator rights. A box given
+one of those folders could reach every project, the person's keys, the
+records that bound it, or programs that run outside it.
+
+A folder an app asked for and the person allowed (`Session.Grant`,
+`Session.CheckGrant`, and a kept folder recorded that way) is also refused
+when it is or lies in the profile's application data: an AppData folder
+(Roaming, Local, LocalLow, or a data folder the person moved) or a folder of
+the home whose name starts with a dot. The home's own `AppData` folder counts
+whatever folders the person moved. A folder below the Temp folder of each
+recorded local data folder stays admitted; Temp itself does not. Apps keep their settings, keys and caches there,
+and a box receives such a folder only when the person picks it
+(`GrantFolder`, the person's own command) or it is the app's own run-from
+folder (ruling 49 item 1). The secret folders above are the second check.
+Test: `TestARequestedFolderInTheProfileDataIsRefused`.
+
+## [KIT-B3] A session's grants
+
+`Open` restores what a stopped session left (KIT-B5), then in one `Setup`
+grants: the program's folder and each `ReadExecute` folder read-execute,
+unless the container already reaches it through ALL APPLICATION PACKAGES as
+the Windows and Program Files folders do (`sandbox.Reaches`); the workspace
+modify; and each folder kept in the box's record whose file identity is the
+one the person gave. A kept folder that moved or is gone is skipped with one
+diagnostic line, and the person gives it again. Every grant goes through
+`GrantBound` with the identity read at that moment. Ancestor attributes
+follow (KIT-S7); unreached ancestors are reported in one line. `Prepare` then
+checks every grant the session needs and holds the sandbox for the session's
+life (KIT-S3).
+
+**Widenings (ruling 49 item 1).** `Options.Widenings` is the app's declared
+widenings, each a kind and the upstream issue that needs it. Only an
+adopter's signed declaration carries any; an app the person boxes gets none
+(box state ruling of 2026-11-23). `ancestor-attributes` adds the app's
+capability (KIT-S7) to every process the session starts. `write-attributes`
+admits `Options.ReadExecuteAttributes`, run-from folders granted read-execute
+plus `FILE_WRITE_ATTRIBUTES` (`sandbox.ReadExecuteAttributes`); without it,
+`Open` refuses such a folder before anything changes. Every other box keeps
+the narrow grant. Tests: `TestWideningsAreDeclaredWithAReason`,
+`TestWideningsReachOnlyTheDeclaringBox` (an access list dump shows
+write-attributes on the declared folder alone, and the boxed child's token
+carries the app's capability only when declared).
+
+## [KIT-B4] The box's home and environment
+
+The box's home is the folder Windows keeps for its profile
+(`sandbox.ProfileFolder`), which the container reaches with no grant and which
+outlives the session. `Environment(base, home, extra...)` keeps from `base`
+only the system's folder and machine variables (`SystemRoot`, `windir`,
+`SystemDrive`, `ComSpec`, `PATH`, `PATHEXT`, the Program Files and
+ProgramData variables, `ALLUSERSPROFILE`, `PUBLIC`, `OS`, the processor
+variables), the terminal and locale variables (`TERM`, `COLORTERM`,
+`WT_SESSION`, `WT_PROFILE_ID`, `LANG`, `LANGUAGE`, `LC_*`, `TZ`) and the
+names `extra` lists, which carry no credential. Every other variable stays
+outside the box. It then names `home`, `roaming`, `local` and `temp` under the
+box's home as `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `TEMP` and
+`TMP`. `Start` runs the program in the container with
+no capability, or with its app's capability alone when its declaration
+carries the `ancestor-attributes` widening (KIT-B3), and no network
+capability; every
+process it starts stays in the box and the session's job.
+
+## [KIT-B5] The end of a session and recovery
+
+`Close` lets go of the launch hold and removes the session's grants from the
+manifest (`Remove` keeping the profile, KIT-S4), after the caller has seen the
+program's whole job end. A boxed program that shares this process's console
+cannot write keystrokes into its input: Windows refuses `WriteConsoleInput`
+from an AppContainer. It can change the console's input and output modes,
+and it can write terminal queries whose replies the console queues as input
+for the next reader. `GuardConsole` records the console's state before the
+program starts (on Windows, `CONIN$` and `CONOUT$` whatever the standard
+handles are, with their modes); nil when the process has no console or the
+platform has no guard yet. Its `Release`, called after the boxed program has
+exited, discards the input queued meanwhile, restores both modes and closes
+the guard's handles; it acts once, and a nil guard does nothing. macOS and
+Linux will implement it with `tcgetattr`, `tcflush(TCIFLUSH)` and
+`tcsetattr`. A `Session` guards the console its program shares; a caller
+that starts a boxed program on this process's console without a `Session`
+uses `GuardConsole` itself (ruling 2026-11-23 KIT-B5 ConsoleGuard). A caller
+that cannot `Close` calls `ReleaseConsole` on every way out once the job is
+stopped. A removal a
+live grant holds back, or another sandbox's edit of a shared access list
+(`ErrBusy`, KIT-S7), is retried for up to 10 s. A caller that cannot
+confirm the job ended leaves the grants in place. The box's next `Open` finds the manifest a stopped or
+crashed session left and removes it first, restoring every access list from
+its snapshot; it reports how many it restored and each list someone else
+changed meanwhile, which keeps that change (sandboxing ruling A3). A failed
+restoration refuses the start and names the path. A junction the boxed
+program made in its workspace is restored as itself (KIT-S2) and never stops
+the restoration, whatever it names. Windows lets a boxed program point a
+junction only at a folder it may change, and refuses it any change to an
+access list (measured).
+
+## [KIT-B6] The person gives a box one more folder
+
+`Session.Grant` and `GrantFolder(root, app, workspace, folder, access,
+protected)` give a box one folder, modify or read-execute, after KIT-B2's
+checks. The folder and its file identity are kept in the box's record first
+(ruling O4), widening an access kept before. A box whose session lock another
+process holds is running: the folder is applied with `GrantLive` (KIT-S8),
+which waits on the sandbox's lock for a session between its `Setup` and its
+launch; a box not running receives it at its next start (KIT-B3).
+Each start records its run-from folders in the box's record: the program's
+folder, `ReadExecute` and `ReadExecuteAttributes`. A folder the app asked for
+(`Session.Grant`, `CheckRequestedFolder`, `GrantRequestedFolder`) is refused
+modify when it is, holds or lies in one of them, and a record that cannot
+be read refuses it. A kept requested folder that overlaps a start's run-from
+folders is skipped at that start with one diagnostic line. A folder the
+person picked keeps the rules above (step 10b ruling S1). Test:
+`TestARequestedFolderMayNotChangeWhatTheBoxRunsFrom`.
+`CheckLaunchFile(root, app, workspace, file, secrets)` refuses a file a
+launcher reads to start the box when it lies in the box root, the
+AppContainer homes, or the workspace or a kept folder of any box under the
+root; with `secrets` it also refuses one that overlaps the person's key
+folders (KIT-B2). This box's record that cannot be read refuses the file
+(step 10b ruling S2). Test: serve
+`TestBoxOpenRefusesLaunchFilesTheBoxCouldWrite`.
+`RemoveFolder(ctx, root, app, workspace, folder)` ends one such folder
+(ruling O4): it leaves the box's record first, so the box's later sessions
+no longer receive it, and a running box loses it at once through
+`RevokeLiveContext` (KIT-S8), which waits on the sandbox's lock until `ctx`
+ends. When `ctx` ends first, and for a folder the running box cannot lose
+exactly, `RemoveFolder` stops the box's session: it marks the session's job
+record stopped, terminates every job the record names through a handle
+duplicated from the launching process, and waits for their processes to
+end. The stopped session admits no member and starts nothing more, and the
+box's next start runs without the folder. The error names the folder and
+says the box was stopped. No path leaves a removed folder reachable after
+`RemoveFolder` returns, unless its error says the box could not be stopped.
+A folder the running session never received is no error. The workspace
+itself is refused: removing it is removing the box (KIT-B7). A
+folder that is gone is matched by its spelling. Only the person's own
+command calls these; a process in a box reaches neither its record nor its
+manifest.
+
+Tests: `TestBoxRuntime` (a real box starts; identity reports its SID and box;
+a folder granted while the program runs opens without a restart; every
+access list is restored), `TestBoxRecoversStoppedSession`,
+`TestBoxRefusesFolders`, `TestBoxBoundariesIgnoreForgedEnvironment` (a
+child process with a forged profile environment still refuses the real
+home, key, browser and program folders), `TestRemoveFolderWhileRunning` (a
+folder removed while the box runs fails its next open, its access list
+equals its snapshot, and the next session does not grant it), `TestBoxEnvironment`, `TestAHardLinkedFileIsGivenReadOnly`, `TestBoxPythonActsAsApp`,
+`TestABoxMadeJunctionDoesNotPinItsGrants` (a real box makes junctions in its
+workspace; its end restores every list and its next start succeeds without
+granting their target), `TestABoxMadeReparsePointDoesNotPinItsGrants` (a
+real box puts a third party's tag on a workspace folder; its end and next
+start are clean), `TestAPnpmWorkspaceBoxes` (a pnpm project with
+junctions, store hard links and a linked package outside it boxes), serve
+`TestBoxedPeerIsNeverThePanel`
+(a private copy of Python inside the box reports as the box), serve
+`TestRunBoxesAndKeepsGrants` (the `run` and `box grant` commands).
+
+## [KIT-B7] The runtime admits boxes
+
+The runtime admits the AppContainer of every box under its box root to each
+of its endpoints, one entry per box SID (identity ID-K1), and never ALL
+APPLICATION PACKAGES. `Boxes(root)` lists the boxes by their folders,
+`root\<app>\<workspace id>`, deriving each SID from the profile name: a box is
+known from the moment its first session makes its folder, and a folder whose
+name is no box is skipped. Only the account's own processes write under the
+root; a box is never given it (KIT-B1, KIT-B2). The first box's start makes the
+root (`Open`); the runtime makes nothing under its state before then and waits
+for it (`WaitForRoot`). `HoldAdmission(root)` then takes `admission.lock` alone
+for the runtime's life and watches the root for new folders; the runtime admits each
+new box, lets its processes check the runtime's own identity
+(`AdmitServerQueries`), and records the admitted SIDs in `admission.json`
+(`Publish`). A box's start (`openabstractions run`) calls
+`WaitForAdmission(root, sid, 5 s)` before it starts the program: it waits until
+the record names the box, and returns at once when no runtime holds the lock,
+since a runtime admits every box under the root when it starts. A lock that is
+not there yet gets one second, the moment a runtime takes to notice a new root. A runtime
+that cannot hold the root logs one line and admits no box; every other caller
+is unaffected. When a box's folder goes, the runtime drops its SID from every
+endpoint at once and from the record. Removing a box deletes its profile and its folder under the root,
+and the runtime drops its SID from admission. `Remove(root, app, workspace)`
+refuses while a session runs (`ErrRunning`), restores what a stopped session
+left from its manifest (KIT-B5), deletes the profile with its home and
+deletes the box's folder; a restoration that fails keeps both. A workspace
+that is gone is found by the path its record holds. With no state folder
+named, `openabstractions run` and `box` keep the root in the runtime state
+under the account's recorded local data folder (`layout.AccountLocalAppData`).
+The endpoints admit at most 1024 boxes:
+a box past that cap is listed under `full` in the record, the runtime writes
+one log line naming the cap, and the box's start tells the person that too
+many boxes exist (`ErrTooManyBoxes`); its program runs without OA's services.
+Every service names a boxed caller by its box subject, and the
+caller's own records are its box's (identity ID-O1). Logging takes a box as an
+emitter (LOG-B1). The root's files belong to OA: the runtime and
+`openabstractions run` read and write them, no third party does, and they may
+change in any release. The public box interface is `abstraction.box` (box
+admission ruling of 2026-11-23).
+
+Tests: `TestAdmissionHandshake`, `TestAdmissionRevokesAndHoldsItsCap`,
+`TestRemoveBox`, serve `TestRuntimeDropsRemovedBoxesAndReportsTheCap`, serve
+`TestBoxRemoveDropsAdmission` (the `box remove` commands end a folder and
+remove a real box, and the runtime drops its SID), serve
+`TestBoxFoldersIgnoreForgedEnvironment`, serve
+`TestBoxedProgramsReachTheRuntimeAsTheirBoxes` (a real runtime admits two
+real boxes of one app and image; each reaches the asks and job services as
+its box, and neither the other box nor the image outside a box sees its
+question or job).
+
+## [KIT-B8] A box peer is a member of its launch's job
+
+A box's AppContainer SID derives from its profile name, and any process of
+the account can start a program under it. A peer counts as the box only as a
+member of the job object the box's launch created (architect ruling 40,
+second addendum; identity ID-O1). `Session.Start` runs the program's first
+process suspended in a job that forbids breakaway (supervision `BeforeRun`),
+keeps a query handle to that job until `Close`, admits the session's check
+to identity (`identity.AdmitBoxMembers`) and writes `job.json` beside the
+box's record, naming the launching process by its pid and creation time and
+its job handles, before the process runs. Every child of the boxed app stays
+in the job. The runtime admits `JobMembers(root, entry)` for every box it
+records: it reads `job.json`, opens the launching process, requires its
+creation time, this account, no AppContainer and medium integrity or above,
+and asks `IsProcessInJob` through a query-only duplicate of each job handle.
+A process with the box's SID outside the job gets user-level proof only.
+A process that can open a box member, which a low-integrity process of the
+account can today, can still start a child in the member's job; the box
+processes' own access lists are ticketed (BOX-PROCESS-ACCESS-LISTS).
+`Close` removes the record and closes the handles. Linux binds a box peer to
+the box's cgroup, and macOS to the spawn audit token's lineage, when those
+boxes ship. Test: `TestBoxPeerIsTheBoxOnlyInsideTheLaunchJob`.
 ## [KIT-R1] The typed refusal
 
 A refusal carries a word the caller reads and a detail the provider's log
@@ -294,6 +857,94 @@ A provider's endpoint admits the runtime programs its installation names: the
 installed runtime beside the provider (both forms on Windows), or the clean
 absolute paths `--runtime-program` names. The connecting process never
 names them.
+
+## Engine packages
+
+An engine package is one engine's files with one manifest, `oa-engine.json`
+([engine.thrift](engine.thrift), architect rulings 2026-11-24 item 46, point
+3, as item 47 amends it). The manifest is the same for every modality: it
+names the capability contracts the engine serves, the binding it is reached
+through, its builds, and the parts of the model set it takes.
+
+## [KIT-PK1] The manifest
+
+`oa-engine.json` holds one `EngineManifest`, read with its generated reader.
+A reader refuses a file above `max_manifest_bytes`, an unknown field, an
+unknown binding kind, kit, backend, loan kind or processor, and a value
+outside its declared bound. `binding.kind` is `oa-ipc`, `http-inherited`,
+`http-path` or `loopback`, and `binding.kit` names the reviewed kit binding
+whose launch and request checks apply. `http-path`: the engine binds an
+AF_UNIX path in INF-EL2's launch folder and serves HTTP there; the launcher
+binds each connection to the engine's tree with `BindUnixServer`. It is
+interim, for a reviewed `llamacpp` build alone. `binding.reason` says why the
+engine is reached on an interim or legacy binding, as one sentence a person
+reads in the engine's Technical details. It is required for
+`http-inherited`, `http-path` and `loopback`, and refused for `oa-ipc`; the
+reader refuses a mismatch with `bad_value`. Each build pins its program, every file of the engine
+folder by size and SHA-256, its app-local runtime, the archives it installs
+from, the publisher entries its review excludes, and that review. Each part
+names its role, the formats it reads, whether a launch needs it, and its loan
+kinds in order of preference; `path` is a read-only grant on the verified
+files.
+
+## [KIT-PK2] Modelhost's engine pins are package data
+
+Modelhost carries its engine packages inside its signed program:
+`llama.cpp-vulkan` (llama.cpp b10825, `chat@1`, `embed@1`, `preload@1`) and
+`stable-diffusion.cpp-vulkan` (master-843-462d675, `video@1`). It reads each
+engine pin from the package's build for the running platform, and holds no
+compiled pin. A package it launches serves the contract it is launched for;
+any other package is refused before a start. A package it launches names the
+kit binding it implements: `llamacpp` with `http-path` (the publisher's
+llama-server on INF-EL2's socket path), or `sdcpp` with `http-inherited`
+(OA's sd-server on KIT-PK4's endpoint) or `loopback` (the publisher's
+sd-server until OA's build is published). Each declares its reason in
+`binding.reason`.
+
+## [KIT-PK3] Loans from the manifest
+
+A pin takes model loans (KIT-MB7) when the package's `weights` part lists a
+loan kind ahead of `path`. The bundled publisher build lists `path`. The
+package `TestLiveLoanChat` reads for OA's build (adopters/llamacpp) lists
+`device:vk_nt` and then `mapping`.
+
+## [KIT-PK4] The inherited endpoint
+
+An `oa-ipc` package's engine serves its contracts on an endpoint it inherits
+(architect ruling 47, choices 14 and 16, and its addendum). The launcher
+creates the AF_UNIX listener at its launch directory's socket path (INF-EL2)
+with `enginelaunch.NewInheritedEndpoint`: not inheritable when created, then marked
+inheritable only for the start's explicit handle list (FAC-P1), the endpoint
+and the launcher handle (`oa-launcher:<H>` in `ABSTRACTION_LAUNCHER`) beside
+the standard ones. `{endpoint}` in the manifest's arguments
+expands to `oa-endpoint:<N>`. The launcher closes its copy with `Handed` as
+soon as the start returns. It reaches the engine through
+`enginelaunch.EndpointClient`, whose every call dials and binds the server
+with identity `BindInheritedUnixServer` against the engine's job before a
+byte is sent, and rechecks the binding before every read and write; any
+other server is refused with `ErrEndpoint`. The engine is ready when
+endpoint@1 `Describe` states every contract in `serves` ready, and its tree
+holds no TCP or bound UDP socket at readiness and at each watch
+(`CheckSocketOnly`). On Windows the engine names its launcher by the handle
+it inherits, which it holds for its lifetime; it reads no other process by id. The engine
+admits only its launcher by the kernel's peer id: the C++ receiver `abstraction/ipc/receiver.hpp` and the Python
+receiver `abstraction.ipc.receiver` (ruling 47, choice 15; abstraction-ipc
+IPC-L4); a package's program is therefore the process the launcher starts,
+and a Python engine names the real interpreter, since a venv `python.exe`
+redirector or `py.exe` would be the engine's parent and every call would be
+refused. The launcher holds the socket file open without delete sharing
+until the launch ends, so no other listener's file can be moved onto the
+path. An `http-inherited` engine takes the same endpoint and admission and
+serves HTTP on it; the launcher's HTTP client, `enginehttp.NewInheritedClient`,
+binds each connection as `EndpointClient` does. OA's sd-server
+(adopters/sdcpp) is one: `--listen-ip oa-endpoint:<N>`, its admission
+`receiver.hpp`'s. Held by: `go/engineproc/endpoint_windows_test.go`
+(`TestAnEngineServesItsInheritedEndpointAndAStrangerIsRefused`),
+`go/engineproc/launcher_windows_test.go`
+(`TestLauncherHandleIsTheOnlyProcessHandleHanded`), the receiver examples'
+`TestReceiverNamesItsLauncherByTheInheritedHandle` and
+abstraction-provider-modelhost `TestModelhostRelaysAnOAIPCEnginePackage` and
+`TestVideoServesOnTheInheritedEndpoint`.
 
 ## Reviewed engine bindings
 
@@ -411,11 +1062,14 @@ video addendum's launch and request conditions, also held in
 `go/sdcpp`:
 
 **[INF-SD4] Command line.** The provider builds `sd-server`'s arguments from
-typed fields (`sdcpp.Args`): `--listen-ip 127.0.0.1` always, the port it
-chose, `--diffusion-model`, `--t5xxl` and `--tae` naming a Wan set's pinned
+typed fields (`sdcpp.Args`): `--listen-ip 127.0.0.1` and the port it
+chose for the publisher's build, or `--listen-ip oa-endpoint:<N>` and no
+port for OA's build (KIT-PK4), `--diffusion-model`, `--t5xxl` and `--tae` naming a Wan set's pinned
 files or `--diffusion-model`, `--llm`, `--vae`, `--audio-vae` and
 `--hires-upscalers-dir` naming an LTX set's pinned files and its upscaler's
-folder (LTX addendum, amendment 1), and only the reviewed device, memory and logging options (`--fa`,
+folder (LTX addendum, amendment 1), or for OA's build
+`--hires-upscaler-file <name>=<path>` naming the upscaler file itself and no
+folder (ruling 2026-11-28, amendment "the upscaler folder"), and only the reviewed device, memory and logging options (`--fa`,
 `--diffusion-fa`, `--diffusion-conv-direct`, `--vae-conv-direct`,
 `--offload-to-cpu`, `--auto-fit`, `--max-vram` with one number,
 `--backend` with `cpu`, `vulkan0`..`vulkan7` or module assignments of them,
@@ -591,7 +1245,6 @@ only when no other model has admitted or running work, and its idle stop
 
 ## Engine launch
 
-
 A provider that starts a third-party engine starts it with a clean
 environment and confirms where it listens. The shared provider kit
 `go/enginelaunch` implements both, and
@@ -671,7 +1324,8 @@ the TCP owner table (`enginehttp.NewClient` or `NewClientWithVerifier`,
 ID-T1), so a process that takes the port after the engine exits receives
 no byte. These
 engines are `sd-server` (stable-diffusion.cpp 462d675, launched by the
-Lemonade provider and by the model host's video kind), `whisper-server`
+Lemonade provider, and by the model host's video kind where OA's build is
+not installed), `whisper-server`
 (whisper.cpp v1.8.4), Kokoros `koko` (b17) and `lemond` with the engines
 it starts (Lemonade 2026.39.1), and TheNoise (0.9.1);
 `research/model-bytes/ENGINE-TRANSPORT.md` records what each needs. A
@@ -679,6 +1333,15 @@ provider applies both rules through one call, `CheckEngineSockets`, which
 takes the socket rule for an engine with no port and the loopback rule
 for an engine on a port. An engine that fails either rule, or a platform
 without owner tables, fails readiness and the provider stops the tree.
+
+After the peer and engine checks, each `enginehttp` connection checks the
+original request context immediately before its first write. An ended context
+closes the connection before any request byte is written. A caller can use
+`enginehttp.WithFirstWriteCheck` to run a check once at that same boundary,
+after the context check. The check must return without waiting, doing I/O or
+calling into the client. An error closes the connection before the write.
+Only `enginehttp` clients use this check. Later writes keep their existing
+peer checks.
 
 **[INF-EL3] The GPU library path gate.** Before every launch that loads
 ROCm's hipBLASLt or rocBLAS kernel files on Windows, the provider runs the
@@ -694,9 +1357,7 @@ reparse point from the root down, and fits; otherwise the launch is
 refused (`ErrKernelPathTooLong`). TheNoise's `--device cuda` launch and the
 model host's PyTorch engine apply it.
 
-
 ## Model memory
-
 
 A provider host places a model's bytes in memory once and lends them,
 read-only, to each engine it launches (VISION.md, 2026-10-01;
@@ -712,9 +1373,8 @@ or one DEFLATE stream, decoded with Go's `compress/flate` on one core. A
 stored source is read with positioned reads on at most sixteen handles,
 unbuffered when its offset is a multiple of 4,096. Each reader maps a
 writable view of one 16 MiB chunk, touches its pages, reads into it and
-unmaps it, so page zeroing, reads and view teardown run on every reader
-(6 GB/s from the Strix Halo's NVMe, 2026-11-12); a DEFLATE or decoded fill
-touches its one view's pages on all cores first. Pages are small pages. The
+unmaps it, so page zeroing, reads and view teardown run on every reader; a
+DEFLATE or decoded fill touches its one view's pages on all cores first. Pages are small pages. The
 caller counts the section's memory before the fill starts. No source is extracted,
 and the fill creates no file, temporary or otherwise. The whole size is
 charged to commit once, at creation.
@@ -801,30 +1461,7 @@ then the archive, and no other ranking; a wider source selection waits for
 its own design. A fill from requested bytes, reading a download's verified
 stream as it arrives, is not built.
 
-**[INF-MS7] Span record.** OA's own record of an object is its `sha256:`
-digest, its length and the SHA-256 of each `ChunkSize` span of its bytes,
-made only when OA hashed every byte: by a fill that hashed the whole object
-(INF-MS2, INF-MS8) and by the packer, which hashes the object it packs
-(INF-MP6). The kit's `SpanRecords` keeps one record per digest in a folder
-of the provider host's private state, bound to the span size, and is the
-one place OA reads span digests from before it trusts them (INF-MP1). A
-record that does not parse, names another digest or span size, or holds the
-wrong number of spans is no record: the next fill hashes the whole object.
-A record that could not be written leaves no record, and the fill that
-made it reports the failure on its section (`Section.RecordErr`, INF-MS8).
-A record is written to a `.record-` file in the folder and renamed into
-place; opening the folder removes such files a killed writer left. The
-folder is private to this account through OA's one private-folder helper,
-abstraction-identity's `go/privatedir` (identity ID-D1), the same one the
-engine socket root uses (INF-EL2): created with a protected DACL that allows this
-account and SYSTEM, set at CreateDirectory, on Windows and mode 0700
-elsewhere; a folder that is a file or a link, that another principal owns,
-or whose DACL is inherited or admits anyone else (any group or other bit,
-elsewhere) is refused (`privatedir.ErrNotPrivate`). The account stays the
-boundary, as for the section itself (INF-MS3). The record lives with the fill and
-the span size, beside the engine-file records the same host keeps (INF-F2),
-and never crosses machines; `abstraction.storage` keeps the object's
-identity (MEMORY-LENDING.md §2, §3).
+- Forwarding citation [INF-MS7] Span record. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-span-records).
 
 **[INF-MS8] Fill through a decoder.** `FillDecoded` creates a section as
 `Fill` does and lets a decoder place the object's bytes in its writable view
@@ -849,9 +1486,37 @@ A decoder reads the region through `RegionReader`, one per goroutine: the
 unbuffered reader a stored fill uses (INF-MS1), so the file cache keeps no
 copy of the bytes.
 
+**[INF-MS10] Fill from an admitted record.** Rulings 2026-11-22 §2
+(amendment to loading ruling A4): proof is paid once, at admission, and
+never on the load path. `SpanRecords.FillAdmitted` creates a section as
+`FillDecoded` does and lets a decoder place the object's bytes in its
+writable view. It takes the admitted index's span digests. When OA holds
+its span record of the object (INF-MS7), the spans must equal it
+(`ErrDigest`) before a section exists. When it holds none, as after a
+vouched admission (INF-MP13), the section's first proof also hashes the
+whole object against its digest and writes the record once it matches;
+only OA's own hashing makes a record. The decoder is given the spans, and
+its finish function still completes every block of every span; nothing is
+hashed. The section is sealed (INF-MS3), carries the spans as its chunk
+digests, and is lent at once with `Proven` false. `Prove` hashes the
+section's spans one at a time through a read-only view and checks its
+context between spans; the caller runs it after the loan at idle priority:
+after a fill, after a borrower change, after a GPU reset (RES-G2) and on
+idle passes. One proof runs at a time. `Prove` holds the section as a loan
+does: an owner's close or a last loan's end during the proof frees the
+section, and calls `release`, when the proof ends (INF-MS5); a proof that
+ends with no loan ended and no close frees nothing. Once every span matches
+the section is `Proven`. Bytes of another digest mark the section damaged
+and are `ErrDigest`; a damaged section lends nothing more (`ErrDamaged`),
+and its owner fills the object again and closes it, its borrowers
+restarting on the new section. A decoder's error, a cancelled fill and a
+refused fill free the section and call `release` once, as INF-MS8 does.
+`Hold` keeps a section as a loan does until the function it returns runs:
+a caller takes it before the loan, so a proof that starts after the
+engine released the section still finds it (INF-MP17). A freed section
+answers `ErrReleased`.
 
 ## Model bytes
-
 
 An engine OA launches receives a model's bytes as a model bytes URI in the
 argument where it takes a model path today (VISION.md, 2026-10-01;
@@ -908,9 +1573,12 @@ when its last loan ends (INF-MS5). An engine that copies the bytes to the
 device releases at the end of its load; one that reads the mapping in
 place keeps the lease until it frees the model. A provider lends a model's
 files in the order its engine loads them, one file when the engine asks
-for it, and fills the next only once the sections lent before it are
-freed (or after 10 seconds, with one log line), so the sections held at
-once are one component's.
+for it. PyTorch fills the next section only after EOF confirms release of
+the previous engine loan or the previous engine's exit is confirmed. It
+ends that loan before admitting the next fill. The original load context
+bounds the wait. A canceled load or an unconfirmed release cannot admit a
+fill. A package proof can still hold and account for its own section
+(INF-MP17).
 
 **[KIT-MB5] Receivers OA ships.** Engines in OA's builds vendor
 `oa_model_bytes.h` (`#define OA_MODEL_BYTES_IMPLEMENTATION` in one
@@ -922,7 +1590,7 @@ the receiver and no path.
 
 **[KIT-MB6] Conformance.** A receiver conforms when it passes the kit's
 suite (`go/modelbytes`): `TestConformance` on Windows and
-`TestConformancePOSIX` on Linux (run under WSL 2026-11-12), each against
+`TestConformancePOSIX` on Linux, each against
 every receiver as a child started with the case's descriptors inherited.
 On Linux the lent object is a sealed `memfd`, a write is an `mprotect`, a
 reopen of `/proc/self/fd/N` for writing and a shared writable mapping, and
@@ -938,9 +1606,345 @@ handle, a file handle named `kind=memory`, a writable file handle and a
 missing path; and the same bytes through a read-only file handle and a
 plain path. A receiver an upstream engine carries passes the same suite.
 
+**[KIT-MB7] The loan form.** An engine's model argument may instead be
+`oa-loan:<N>`, `N` an inherited read handle carrying one encoded storage
+`Loan` (storage CONTRACT.md STO-N4). The generated receivers of
+`loan.thrift` read it: C (`abstraction-storage/c`), C++, Python and Go. They
+take this kit's handle primitives as their table: `oa_handles_ops()` in
+`oa_model_bytes.h`, `HANDLE_OPS` in `oa_model_bytes.py`, and
+`go-core/handles` `Ops` in Go (`idl/EXCEPTIONS.md`, class E2). A `mapping`
+part with backing `section` is the `kind=memory` section of KIT-MB2, one with
+backing `memfd` the sealed `memfd`, and one with backing `file` a read-only
+file handle or file-backed section; the checks of KIT-MB3 apply to each.
+The `fd:` URI of KIT-MB1 is accepted beside `oa-loan:` in 0.9.0 and leaves
+in 0.9.1. `TestLoanConformance` runs all four receivers against sealed
+sections on Windows: two parts and a lease received, mapped and released,
+and the refusals `wrong_type`, `document`, `writable`, `kind_absent`,
+`overflow`, `duplicate`, `size` and `handle`, each closing the lease.
+
+**[KIT-MB8] Device parts in the engine.** OA's llama.cpp
+(`adopters/llamacpp`) imports each `vk_nt` device part of `weights`
+(storage STO-N7) as a buffer of its Vulkan device's default buffer type,
+through `ggml_backend_vk_buffer_import_win32`, which the backend registry
+answers. It points every tensor that lies wholly inside a part, at an
+offset the buffer type's alignment admits and with its allocation size
+inside the part, at its offset there, and does not upload it. It copies
+from the `mapping` part each tensor that straddles parts, lies outside
+every part, needs repacking or sits at a refused offset. A part that does
+not import (another device, a wrong handle) leaves the rest of the role on
+the copy path. The imported buffers carry no device address: weights are
+read by shaders and never written. `--fit` still counts imported weights as
+needed (open). Architect ruling 2026-11-24, 4b.
+
+## Model residency
+
+Model residency (`oa:residency`) owns model memory: it fills a model once,
+proves it, holds it and lends it to engine providers through
+`abstraction.storage/loan@1` (architect rulings 2026-11-22, Model loading
+A1; 2026-11-23, A1 to A7). The kit's `go/residency` is the lender and its
+transport host; `residencyd` (abstraction-provider-modelbridge
+`go/cmd/residencyd`) serves it. Stage 2c lends every part as a mapping, and
+the engine copies it once. Stage 2b holds a GGUF model's weights in device
+memory and lends them as read-only device parts beside a file-backed
+mapping (KIT-MR9, KIT-MR10; architect ruling 2026-11-24, 4).
+
+**[KIT-MR1] The service.** `residencyd serve` answers `Borrow`, `Return`
+and `Loans` on the shared identity-bound transport at the per-account
+endpoint `residency`, for programs of its own account. A peer whose
+identity the transport could not obtain is `caller_unavailable`, one below
+the Program proof is `identity_required`, and another account's program
+reads `not_permitted`. A borrow that accepts no `mapping` is
+`no_acceptable_delivery`: every loan carries a mapping part of each role,
+and device parts come beside the weights mapping (KIT-MR9).
+
+**[KIT-MR2] A holding.** One holding stands per storage manifest id, with
+one section per lent entry by manifest role: `weights`, `projector`,
+`weights.config` and `template`. `residencyd` binds the manifest through
+the local stores' projection (MODELBRIDGE-L19); an entry with no published
+digest is refused, and no path leaves the lender. A part an admitted OA
+package holds is filled from the package and proved after the loan
+(INF-MP17, INF-MS10); every other part is filled from its file, region or
+DEFLATE member and proved at the fill (INF-MS1, INF-MS2, INF-MS7). Parts
+fill one at a time. A model's sections are counted in one
+`abstraction.resource` lease on `memory`, taken before their fills and
+released when the last of them is freed (`--hold memory`, `AcquireFree`,
+KIT-MR14).
+
+**[KIT-MR3] Residence.** The holding keeps each section with
+`Section.Hold` (INF-MS10). The end of its last loan then frees nothing, and
+a restarted engine borrows the model again with no fill. The holding is
+given up when one of its resource leases ends, when a part fails its
+proof, when its device is lost (KIT-MR11), and when the lender closes. Its sections then lend nothing more and are
+freed at their last loan's end (INF-MS5), and the next borrow fills the
+model again.
+
+**[KIT-MR4] Borrow.** A borrow is checked in this order. `invalid`: a model
+that is no `sha256:` and 64 lower-case hex digits, a launch outside 1 to 128
+characters or with a control character, 0 or more than 4 accepted
+deliveries, more than 7 device types. `not_permitted`: the caller lacks
+`abstraction.storage/borrow` on `model:<manifest id>` (KIT-MR7).
+`no_acceptable_delivery`: `mapping` is not accepted. `unavailable`: the
+borrowing process cannot be reached, or the model cannot be filled or lent.
+`unknown_model`: no store publishes the manifest. `busy`: the caller's
+deadline passes while the holding fills or is re-checked (KIT-MR11); the
+fill or re-check goes on. A borrower that
+arrives during a fill waits for it, and every borrower of one model is lent
+from its one holding.
+
+**[KIT-MR5] The handles.** The lender opens the borrowing process with
+`PROCESS_DUP_HANDLE` by the process id the transport bound to the call,
+whose process handle the binding holds for the call, and checks its
+creation time. It duplicates each part's section there with
+`SECTION_MAP_READ` and `SECTION_QUERY` only, each device export of
+KIT-MR9 with `DUPLICATE_SAME_ACCESS`, and one lease pipe's write end
+(KIT-MB4) with `FILE_GENERIC_WRITE`, all non-inheritable. The borrower
+passes them to the engine through supervision's handle list. A lent part
+carries `delivery` `mapping`, `backing` `section`, `offset` 0 and `writable`
+false. The loan carries `residence` `memory`, and `proven` true once every
+section is proven. A borrow that fails after a duplicate closes every
+duplicate it placed.
+
+**[KIT-MR6] The ledger.** A loan ends when its lease pipe reads end-of-file
+(the engine released it or exited) and at `Return`. Only the borrowing
+program returns its loan; another program's `Return` is `not_permitted`.
+`Return` ends the loan's section loans at once. The lender's read end of
+the lease pipe closes when the engine closes its end. `Loans` pages the
+caller's own loans in force, oldest first, with `limit` 1 to 64. A page
+also stops before a loan that would carry its encoded reply past one
+frame (`MaxFrameBytes`, 1 MiB): it then carries fewer loans, reads
+`complete` false and names its continuation. Asserted by
+`TestLoansPagesStayInsideOneFrame`. A
+continuation names a page position the lender keeps for its caller, the
+latest 4,096 of them; one it does not keep, or another program's, is
+`invalid`.
+
+**[KIT-MR7] The borrow right.** `abstraction.storage/borrow` on resource
+`model:<manifest id>` is in the compiled rights catalogue
+(abstraction-facade `go/grants`, storage `RIGHTS.json`), declared by
+abstraction-storage `BorrowAction`. The runtime installs exact model rules
+for OA's shipped engine providers from current local inventory. `residencyd`
+checks the configured `--borrower-program` and its running image, then asks
+Rights as the designated enforcer for the authenticated borrower. Before it
+duplicates handles it rechecks the current manifest and obtains a fresh
+decision. An absent Rights listener gives `unavailable` and `residencyd`
+logs the absence. An `unavailable` reply from a live service can start one
+connection-ready retry within the caller's deadline.
+The default programs are `modelhostd` and `pytorchd` beside `residencyd`.
+A shared interpreter (identity `SharedInterpreterProgram`) is refused as a
+borrower program, since every
+script it runs would borrow. An application never borrows.
+
+**[KIT-MR8] Platforms.** The lender is built on Windows. On Linux it
+compiles and every borrow reads `unavailable`: `modelfiles` builds no
+sealed `memfd` (INF-MS6), and the identity-bound transport carries no
+descriptors to place one in the borrower.
+
+**[KIT-MR9] Device holdings.** The lender gives a model a device form when
+its `weights` entry is GGUF, held as a plain file or a STORED region on a
+local volume, `residencyd` serves with `--hold card:<n>`, and the borrow
+that starts the holding's fill lists `device` in `accepts` and `vk_nt` in
+`devices`. The weights' mapping part has `backing` `file`: a read-only
+file-backed section of the model file, which the lender holds open with
+`FILE_SHARE_READ` alone for the holding's life, so no process writes,
+renames or deletes it; the section's DACL grants OWNER RIGHTS map-read and
+query alone, and the borrower receives it with `SECTION_MAP_READ` and
+`SECTION_QUERY`, its `offset` the region's offset in the file. A file that
+refuses the share-deny open, lies on a network share or is no GGUF gets no
+device form, and every other loan is stage 2c's. The device is the Vulkan
+device of the adapter the resource service names `card:<n>`, matched by
+LUID (`CardAdapter`; on Windows `card:0` is the hardware adapter DXGI
+describes with the most GPU-visible memory, RES-T2). The lender reads the
+GGUF tensor table's data offsets (gguf `ReadTensors`) and packs whole
+tensors in file order into allocations of at most the device's
+`maxMemoryAllocationSize` (`PackTensors`); a tensor larger than one
+allocation gets no device part, the header and metadata stay in the
+mapping alone, and a loan carries at most 128 parts, so device parts past
+that bound are left to the mapping. One pass fills the allocations from the
+file through the staging buffer and hashes the object's digest, which must
+equal the published digest or the model gets no device form, each 64 MiB
+chunk's digest (KIT-MR11) and each part's digest. A loan of a device
+holding carries the weights mapping and one part per allocation with
+`delivery` `device`, `device` `vk_nt`, no `backing`, `offset` and `length`
+in the role's coordinates, `writable` false and the digest of its own
+bytes, and `residence` `device`; a borrower that accepts no `device`
+receives the mapping alone. Each export is placed in the borrower with
+`DUPLICATE_SAME_ACCESS` (KIT-MR5). One `card:<n>` lease per model counts
+its allocations; its sections count as KIT-MR2 states. A device holding is
+freed once it is given up and its last loan has ended: its allocations, its
+held file and its card lease. Asserted by
+`TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts`,
+`TestAModelWithNoTensorTableIsLentFromMemory`,
+`TestAFileOpenForWritingGetsNoDeviceForm` and, on the GPU with
+`OA_LIVE_VULKAN=1`, residencyd's
+`TestLiveDeviceHoldingLendsReadOnlyDevicePartsAndRepairsDamage`.
+
+**[KIT-MR10] Device parts are read only.** A read-only import of an
+exported allocation uses the exporter's memory (`research/loans-2b/README.md`),
+and architect ruling 2026-11-24, 4c's shared branch applies: every
+device part is read only. Allocations are exported with `dwAccess`
+`GENERIC_READ` under the DACL above, every device part carries `writable`
+false, and every admitted borrower that accepts `device` and `vk_nt`
+receives them. No writable device handle exists in any process. `Borrow`
+carries no engine-identity argument; the lender decides from the
+borrower's verified identity (KIT-MR12).
+
+**[KIT-MR11] Chunks and the re-check.** A device holding's integrity unit
+is a chunk: `ChunkBytes` (64 MiB) of the role's object from its byte 0, the
+last one short. A chunk that spans two allocations is read from both. The
+fill takes each chunk's sha256 from the bytes it uploads, in the one pass
+that proves the object and each device part: the lender writes the role's
+bytes in order to one `ChunkHasher`, the header and the bytes outside every
+part from the file and each part's bytes as `vulkan` `Device.Fill` uploads
+them. A device part's digest is the sha256 of its own bytes. Reading device
+memory back is one `vkCmdCopyBuffer` of at most 64 MiB from the allocation
+into a host-visible, host-cached 64 MiB staging buffer kept per device, a
+fence wait of 1 s and the hash on the CPU. A copy that takes over 250 ms
+halves the device's copy size, down to 4 MiB, for fills and re-checks
+alike; digests stay per 64 MiB. One copy is in flight per device. Re-check
+copies run on a queue of a second family, a transfer-only one first, at the
+lowest global priority the driver grants (`VK_KHR_global_priority` or
+`VK_EXT_global_priority`, `LOW`). A fence that does not signal within 1 s,
+or `VK_ERROR_DEVICE_LOST`, fails the call: the device takes no further
+copy, nothing retries, and the lender gives the holding up. After a GPU
+reset (RES-G2) a lost device gives the holding up, and the next borrow
+refills and proves it; a device that survived the reset gets a full
+re-check before its next loan. A failed chunk marks the holding damaged
+(`modelfiles.ErrDamaged`): new borrows wait for the repair (`busy` past
+the caller's deadline, KIT-MR4), the chunk refills from the held file and
+is proved again by reading it back, and the lender then calls
+`YieldBorrowers` on the holding's card lease with reason `damaged`; a
+chunk that stays damaged gives the holding up. No loan is made from a
+holding with an unverified chunk (architect ruling 2026-11-24, 4d).
+`residencyd` with `--hold card:<n>` hears resets through the kit's GPU
+fault handling (`gpufault`, RES-G1, RES-G2), which asks the lender to
+re-check (`Lender.GPUReset`); a re-check or fill whose copy reads
+`ErrDeviceGone` gives up every holding on that device and closes it, and
+the next fill opens the adapter again. Asserted by
+`TestChunkHasherHashesRoleChunksAcrossWrites`,
+`TestACopyOver250msHalvesTheCopySizeDownTo4MiB`,
+`TestAResetRechecksAndADamagedChunkIsRefilled`,
+`TestALostDeviceGivesTheHoldingUpAndTheBorrowRefills` and, on the GPU with
+`OA_LIVE_VULKAN=1`, `TestLiveFillExportImportReadBack` and residencyd's
+`TestLiveDeviceHoldingLendsReadOnlyDevicePartsAndRepairsDamage`, whose
+test hook flips one byte of an allocation.
+
+**Device memory** comes from the kit's `go/residency/vulkan`, built on
+64-bit Windows; elsewhere every call answers `errors.ErrUnsupported`
+(architect ruling 2026-11-24, 4e). It calls `vulkan-1.dll`, loaded from
+System32 alone (`LOAD_LIBRARY_SEARCH_SYSTEM32`), through `syscall`, with no
+cgo and no third-party binding. Every structure a call reads, and each
+structure on its `pNext` chain, is pinned with `runtime.Pinner` for that
+call; `TestStructuresMatchTheCLayout` pins their sizes and offsets to the C
+headers. `Open` takes the adapter by LUID (`PhysicalDevices` lists them). An
+allocation is one dedicated exportable `OPAQUE_WIN32` allocation of the
+first `DEVICE_LOCAL` memory type its buffer allows, at most the device's
+`maxMemoryAllocationSize`. Its export carries `GENERIC_READ` under a DACL
+that grants OWNER RIGHTS `GENERIC_READ` alone, so no handle to the
+allocation gains more access by duplication; with the default DACL the
+Radeon 8060S driver let `DuplicateHandle` raise a `GENERIC_READ` export to
+`GENERIC_ALL`. The lender keeps the export handle for the allocation's life
+and places it in a borrower with `DuplicateHandle` and
+`DUPLICATE_SAME_ACCESS`, non-inheritable. Nothing in production imports;
+the live test's child process imports as a borrower would, reads the bytes
+back and finds that its GPU write through the import leaves the
+exporter's bytes unchanged.
+
+**[KIT-MR12] The borrower's signature.** At each `Borrow` from a program of
+KIT-MR7, before asking Rights to decide, the lender verifies the borrowing
+process's image with Authenticode (identity `VerifyHeldFile`). The image's
+signer (O, CN, C, serialNumber and jurisdiction) MUST equal the signer of
+the lender's own image, and its signed OriginalFilename MUST be the file
+name of the matching `--borrower-program`. A missing signature, an
+untrusted chain, a catalog signature and a mismatch read `not_permitted`
+with detail `borrower signature`. The verified file is the running image.
+The lender names the image by its file object (`QueryFullProcessImageName`,
+which follows a rename), opens that file sharing reading only, and requires
+the image's name read again to be the held handle's final path; the held
+file's name cannot change while it is held. It then opens the process's
+image name (`ProcessImageFileName`, the name the process was started by)
+and requires its volume serial number and file id to equal the held
+file's. A file it cannot open or match reads `not_permitted`. A verdict is
+remembered by the held file's identity `FileStamp` (volume serial number,
+file id, size, last-write and change times), the latest 64 of them. When
+the lender's own image carries no signature (a developer build), it admits
+a borrower program by path and writes one log record per borrower program
+per start, at its first borrow, naming the path rule. A lender whose own
+signature cannot be read, or is refused, admits no borrower. Installer
+builds are signed, and the path rule never runs in an installed product.
+Per-user and per-machine installs take the same check. Stated limit: a
+program of the same account can also replace `residencyd` and rewrite the
+rights decision file (RIGHTS-R28); the check closes a replaced borrower
+beside a signed lender (architect ruling 2026-11-24, R2). Asserted by
+`TestSignatureAdmitsOnlyResidencydsPublisherAsTheBorrowerProgram`,
+`TestTheLendersOwnSignatureChoosesTheRule`,
+`TestTheSignatureRuleRefusesWhatItCannotVerifyAndLogsThePathRuleOnce`,
+`TestHeldImageIsTheFileTheBorrowerRuns`,
+`TestAnUnsignedLenderAdmitsByPathAndLogsOnce`, and with `oa_identitytest`
+`TestASignedBorrowerIsLentAndAnUnsignedCopyIsRefused` and
+`TestABorrowerReplacedWhileItRunsIsRefused`.
+
+**[KIT-MR13] Loan limits.** One borrower program holds at most
+`MaxLoansPerProgram` (64, one `Loans` page) loans in force, and at most
+`MaxLoansPerModel` (8) of one model. A loan counts from the borrow's check
+until its ledger row leaves (KIT-MR6). The check runs after `not_permitted`
+and before any fill; the next borrow reads `unavailable` with detail
+`loan limit: 64 loans in force` or `loan limit: 8 loans of this model in
+force`. Another program's loans do not count, and a `Return` or an
+engine's release makes room at once. The bounds are constants (architect
+ruling 2026-11-24, R3). A borrower treats the refusal as every
+`unavailable`: its engine reads the model file. Asserted by
+`TestALoanPastTheBorrowersLimitIsUnavailable`.
+
+**[KIT-MR14] Lease groups.** The lender holds one `abstraction.resource`
+lease per model per resource, labelled `residency: <model>`: one on
+`memory` for its sections and one on `card:<n>` for its device
+allocations. Each is the holding of a lease group (resource RES-L11).
+After each `lent` whose borrow names a `resource_lease` (STO-N8), the
+lender calls `AddBorrower` on each of the model's holding leases with that
+lease and, as `borrower_program`, the borrowing program the transport
+bound to the `Borrow` call. It reads no resource `Table`: the resource
+service compares the program with the lease's holder under its own lock
+(resource RES-L11), and a lease another program holds reads
+`not_permitted` and joins no group. When a loan ends the lender calls
+`RemoveBorrower` on each group the loan joined, unless another loan in
+force of the same model names the same `resource_lease`. A failed group
+call, a refusal or an error such as `unknown_method` from a runtime
+without the group methods, writes one log line, and the loan stands.
+`residencyd`'s declaration rules are `abstraction.resource/hold` and
+`abstraction.resource/lend` on `memory` and on its card, and no others
+(KIT-MR15); `modelhostd` names the lease the holder granted the engine it
+is about to launch. Asserted by
+`TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts`,
+`TestALeaseOfAnotherProgramJoinsNoGroupAndASharedLeaseStays` and
+`TestAFailedGroupCallLeavesTheLoanStanding`.
+
+**[KIT-MR15] Registration.** `residencyd` is the declared provider
+`residency` (component `oa:residency`), which Setup declares through the
+Panel ahead of `modelhost` whenever `residencyd` sits beside `modelhostd`,
+and withdraws with the last of `modelhost` and `pytorch`. The declaration
+names the program beside `modelhostd`, the contract
+`abstraction.storage/loan@1` and the fixed endpoint `residency` of KIT-MR1;
+`modelhostd` and `pytorchd` dial it with `--residency residency`. Its serve
+line names `--state` the folder `residency` inside the model host's state
+folder, `--hold memory`, each engine provider as `--borrower-program` and
+the model host's store configurations as `--config`. `--hold` is
+repeatable with at most one `memory`, which counts each model's sections,
+and at most one `card:<n>`, the adapter device parts are allocated on and
+counted in (KIT-MR9); a second of either kind is a usage error, exit 2.
+The declaration's serve line names `--hold memory` and `--hold card:<n>`,
+and its resources name `card:<n>`, where `n` is the card modelhost's
+declaration holds, 0 when it names none. The runtime writes
+`abstraction.resource/hold` and `abstraction.resource/lend` on `memory` and
+on that card for the lender's program, with hold on `awake` as for every
+card holder, and starts it as soon as the runtime serves (facade FAC-R8): it answers
+`abstraction.facade/endpoint@2` `Describe` on its endpoint, loan@1 `ready`
+once the resource service answers and `not_ready` with the reason before.
+It stops with the runtime, at an upgrade's stop, at withdrawal and when
+supervision stops relaunching it; its loans end with its process.
+`residencyd` makes its state folder at every start. An idle `residencyd`
+holds no model memory.
 
 ## Model packs
-
 
 OA's model packs keep 16-bit float weights in an in-house exponent codec
 where it loads faster than the disk, and every other tensor as it is
@@ -1092,14 +2096,33 @@ unique in any letter case. The archive's own zip writer writes Zip64 fields wher
 an offset or the entry count needs them. `WriteZip` encodes each file twice,
 first to learn its entry's size and CRC-32 and the index that precedes the
 entries, refuses the archive if the two encodings differ, and gives each
-weight file's span record to `SpanRecords` (INF-MS7). `ReadZip` accepts an
-archive whose entries are all STORED and unencrypted, whose index is present,
-at most 64 MiB, of this format and version, parses with no unknown field and
-names every other entry once; whose entry names, and whose paths and entry
-names, are unique in any letter case; whose files have such paths, the entry their
-units call for, data on the 64 KiB boundary, an index whole by INF-MP1 that
-uses exactly the entry's bytes, and tensors inside the file
-(`ErrCorrupt`); it reads no file's data. Go's `archive/zip`, bsdtar (`tar`)
+weight file's span record to `SpanRecords` (INF-MS7). An archive from a
+mirror or a peer is untrusted input (rulings 2026-11-22 §2, Security).
+`ReadZip` reads the zip layer with OA's own reader, which accepts exactly the
+subset the writer writes: an end record that is the file's last 22 bytes,
+with no comment and one disk; where any of its fields holds the Zip64
+marker, a Zip64 end record of 56 bytes and its locator just before the end
+record, naming disk 0 of 1 and agreeing with every end-record field that is
+not a marker; a central directory of at most 64 MiB ending where the end
+records start and holding exactly the counted entries; entries with method
+STORED, one size, no flag but UTF-8 (no encryption, strong encryption, data
+descriptor or masked header), disk 0, extra fields inside their entry with
+no ID twice, and a Zip64 field exactly where a field holds its marker,
+holding exactly the marked fields; local headers equal to their central
+entries in name, flags, method, CRC-32 and sizes, with Zip64 sizes in both
+or in neither; the index as the first entry, at the archive's first byte;
+and entries in offset order, none overlapping, with at most 26 zero bytes
+between one entry's data and the next local header (the writer's padding
+excess) and none before the central directory. It refuses every other
+archive (`ErrCorrupt`). `ReadZip` then accepts an archive whose index is at
+most 64 MiB, matches its CRC-32, is of this format and version, parses as
+one JSON object with no unknown field and names every other entry once;
+whose entry names, and whose paths and entry names, are unique in any letter
+case; whose files have such paths, the entry their units call for, data on
+the 64 KiB boundary, an index whole by INF-MP1 that uses exactly the entry's
+bytes, and tensors inside the file (`ErrCorrupt`); it reads no file's data.
+It reports the archive's size and the SHA-256 of its index entry's bytes,
+which admission binds (INF-MP13). Go's `archive/zip`, bsdtar (`tar`)
 and PowerShell's `Expand-Archive` list such an archive and extract every
 file entry, Zip64 fields included.
 
@@ -1192,10 +2215,10 @@ one file to the path given, several into a folder that must be absent or
 empty. No command overwrites a file. The archive `pack` writes and each
 file `restore` writes go under a temporary name in the target's folder and
 are renamed to the target at the end without replacing anything: Windows
-`MoveFileW` without replace, Linux `renameat2` with `RENAME_NOREPLACE`,
-macOS `renamex_np` with `RENAME_EXCL`, and on other systems, or where the
-filesystem refuses that flag, a hard link and then removal of the
-temporary name. The target never holds part of a file, and the temporary
+`MoveFileEx` with zero flags on the same volume, Linux `renameat2` with
+`RENAME_NOREPLACE`, macOS `renamex_np` with `RENAME_EXCL`, and on other systems,
+or where the filesystem refuses that flag, a hard link and then removal of
+the temporary name. The target never holds part of a file, and the temporary
 file is removed on any failure. A restore that fails removes every file and folder it made. Exit
 status 0 done, 1 a file could not be read or written, 2 usage, 3 refused (a
 pickle, a weight file that is not safetensors or GGUF, an archive that fails
@@ -1265,7 +2288,8 @@ elsewhere `Open` reports `errors.ErrUnsupported`. The design's sources and build
 are in `npudecode/native`; built files stay outside OA's trees until the
 owner decides they ship (`research/security-reviews/npu-toolchain-iron-1.4.3.md`
 condition 5). Measured in
-`research/model-locators/GPU-AND-MATRIX-DECOMPRESSION.md` §14. No
+`research/model-locators/GPU-AND-MATRIX-DECOMPRESSION.md` §14. A fill with
+a `DeviceChoice` decides per fill whether the device decodes (INF-MP14). No
 provider host passes a device yet, since none fills from an archive.
 
 **[INF-MP11] The `exp-ans-v1` unit.** OA's own static rANS coder
@@ -1376,3 +2400,38 @@ per unit (2 MiB decoded; for exp-ans-v1 at most 16 bytes of packed overhead)
 and Restore decodes in a 256 MiB window (INF-MP1, INF-MP9); there is no
 contract total-object-size cap. ProveBase's one full SHA-256 pass is O(base
 length), but it adds no base-sized copy and no per-unit whole-base hash.
+
+- Forwarding citation [INF-MP13] Admission. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).
+
+**[INF-MP14] The decode policy.** Rulings 2026-11-22 §2 (Decoding devices:
+residency chooses the device per fill). `FillOptions.Choice`, a
+`DeviceChoice`, decides for each fill of `FillZipWith` and `FillAdmitted`
+whether its `FixedDevice` or the CPU decodes the file's `exp-fixed3-v1`
+units. The CPU decodes by default. The device decodes while the machine is
+on battery, or while programs other than this one keep at least a set share
+of core time busy. The policy is data: `decodepolicy.json` holds
+`DecodePolicy` values by profile name (`device_on_battery`,
+`device_when_cores_busy`, `load_window_ms`, `load_reading_max_age_ms`), a
+host's engine profile names one, and `default` serves every other name.
+`ParseDecodePolicies` refuses data with no default or a value out of
+bounds. The readings come from resource's platform binding (RES-P1)
+through `SystemConditions`, and a test injects its own `Conditions`. Core
+load is the share of core time other programs kept busy since a reading at
+least `load_window_ms` and at most `load_reading_max_age_ms` old; with no
+such reading the decision measures one window, bounded by the fill's
+context. The power source is read first; on battery with
+`device_on_battery` no load is measured. The CPU decodes, and nothing is
+read, for a file with no unit a device takes, with no device (the
+`DeviceChoice` names why) and with a device that refuses work after a
+failure or distrust (INF-MP10). A device another fill holds hands this fill
+to the CPU. A reading that fails counts as mains power and idle cores and is
+logged; outside Windows both readings fail. Every decision is logged with
+its reason and reported in `FillReport.Decision`. A device the policy chose
+that fails hands its batch and every later one to the CPU, as INF-MP10
+says, logged through the choice's log. Without a `Choice`, `FillOptions.Device`
+keeps INF-MP10's behaviour. The GPU decoder the ruling names as a third
+backend is not built.
+
+- Forwarding citation [INF-MP15] Pack on ingest. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).
+- Forwarding citation [INF-MP16] Catalogue representations. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).
+- Forwarding citation [INF-MP17] Loading from packages. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).

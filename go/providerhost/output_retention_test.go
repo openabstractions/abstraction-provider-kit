@@ -14,6 +14,7 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-identity/go/privatedir/privatetest"
 	"github.com/openabstractions/abstraction-identity/listen"
+	inference "github.com/openabstractions/abstraction-inference/go"
 	api "github.com/openabstractions/abstraction-storage/go/abstraction/storage/content"
 )
 
@@ -45,6 +46,10 @@ func retainedContent(t *testing.T) (*DesignatedContent, func(time.Duration)) {
 func store(t *testing.T, content *DesignatedContent, data []byte) string {
 	t.Helper()
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+	// The writer answers present for held bytes and writes nothing.
+	if _, held := content.Store.Find(digest); held {
+		return digest
+	}
 	ref, err := content.Store.Place(digest, int64(len(data)))
 	if err != nil {
 		t.Fatal(err)
@@ -69,6 +74,35 @@ func publish(t *testing.T, content *DesignatedContent, data []byte) string {
 func present(content *DesignatedContent, digest string) bool {
 	_, ok := content.Store.Find(digest)
 	return ok
+}
+
+func TestOutputWriterPublishesPictureAndSpeechToItself(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("native OutputWriter process proof runs on Windows and Linux")
+	}
+	content, _ := retainedContent(t)
+	endpoint := serveContent(t, content).Endpoint
+	writer, err := content.OutputWriter(endpoint, func(profile, media string) (int64, bool) { return 1024, true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := inference.Subject{Program: content.Self}
+	for _, test := range []struct{ profile, media, data string }{
+		{"image", "image/*", "\x89PNG\r\n\x1a\nfixture"},
+		{"speech", "audio/wav", "RIFF\x07\x00\x00\x00WAVEfixture"},
+	} {
+		t.Run(test.profile, func(t *testing.T) {
+			data := []byte(test.data)
+			digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+			commit, outcome := writer(t.Context(), subject, test.profile, test.media, int64(len(data)))
+			if commit == nil || outcome != inference.ContentResolved {
+				t.Fatalf("prepare: %v", outcome)
+			}
+			if outcome := commit(t.Context(), digest, data); outcome != inference.ContentResolved || !present(content, digest) {
+				t.Fatalf("publish: %v, digest visible %t", outcome, present(content, digest))
+			}
+		})
+	}
 }
 
 // KIT-V5: the provider's copy of a picture goes 24 hours after its last

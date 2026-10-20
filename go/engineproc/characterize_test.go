@@ -23,6 +23,7 @@ import (
 	"github.com/openabstractions/abstraction-facade/go/supervision"
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-provider-kit/go/devicelost"
+	"github.com/openabstractions/abstraction-provider-kit/go/enginelaunch"
 	"github.com/openabstractions/abstraction-provider-kit/go/refusal"
 )
 
@@ -51,9 +52,19 @@ func init() {
 		fmt.Fprintf(os.Stdout, "passed=%q\n", os.Getenv("OA_KIT_PASSED"))
 		fmt.Fprintln(os.Stderr, "stderr line")
 		os.Exit(0)
+	case mode == "prompt":
+		// A stand-in engine quoting a caller's prompt on both streams, then
+		// a line past the record's cut.
+		fmt.Fprintln(os.Stdout, "prompt: "+fixturePrompt+" (stdout)")
+		fmt.Fprintln(os.Stderr, "prompt: "+fixturePrompt+" (stderr)")
+		fmt.Fprintln(os.Stderr, strings.Repeat("x", 3*lineBytes)+fixturePrompt)
+		fmt.Fprintln(os.Stderr, "after the long line")
+		os.Exit(0)
 	case mode == "sleep":
 		time.Sleep(time.Minute)
 		os.Exit(9)
+	case mode == "network":
+		networkChild()
 	}
 	os.Exit(70)
 }
@@ -374,6 +385,36 @@ func TestCharacterizeOwnedWatchNotResident(t *testing.T) {
 	}
 }
 
+// An engine the kernel denies the network has its socket rule read once at
+// readiness (KIT-P7): tables it cannot read are a diagnostic, a socket it
+// finds refuses, and nothing samples it afterwards.
+func TestOwnedReadsADeniedEnginesSocketsOnceAtReadiness(t *testing.T) {
+	ready := func(context.Context) (bool, error) { return true, nil }
+	denied := func() *Process { p := running(); p.denied = true; return p }
+	calls := 0
+	var reported []error
+	unread := &Owned{Name: "m", Process: denied(), ReadyWithin: time.Minute, Probe: ready, Watch: time.Millisecond,
+		SocketWord: "engine:socket", Report: func(err error) { reported = append(reported, err) },
+		Sockets: func() error {
+			calls++
+			return fmt.Errorf("%w: %w: no process tree to check", enginelaunch.ErrNetworkSocket, enginelaunch.ErrSocketsUnread)
+		}}
+	if err := unread.Ready(context.Background()); err != nil {
+		t.Fatalf("an unread diagnostic refused: %v", err)
+	}
+	if len(reported) != 1 || !errors.Is(reported[0], enginelaunch.ErrSocketsUnread) {
+		t.Fatalf("diagnostic %v", reported)
+	}
+	found := &Owned{Name: "m", Process: denied(), ReadyWithin: time.Minute, Probe: ready, SocketWord: "engine:socket",
+		Sockets: func() error { return fmt.Errorf("%w: tcp 1.2.3.4:5 owned by process 7", enginelaunch.ErrNetworkSocket) }}
+	if err := found.Ready(context.Background()); refusal.WordOf(err) != "engine:socket" || !strings.Contains(err.Error(), "despite the kernel's network deny") {
+		t.Fatalf("a socket found under the deny: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("a denied engine's sockets were read %d times", calls)
+	}
+}
+
 func TestCharacterizeProcessWithoutSupervision(t *testing.T) {
 	var none *Process
 	if none.PID() != 0 {
@@ -461,52 +502,6 @@ func TestCharacterizeReport(t *testing.T) {
 		t.Fatalf("report %q / %q", errBuf.String(), logBuf.String())
 	}
 	Report(nil, nil, "prog")(x) // no logger and no stderr write nothing
-}
-
-func TestCharacterizeLog(t *testing.T) {
-	if _, err := OpenLog("relative.log", 10); err == nil || !strings.Contains(err.Error(), "not absolute") {
-		t.Fatalf("relative: %v", err)
-	}
-	p := filepath.Join(t.TempDir(), "sub", "engine.log")
-	l, err := OpenLog(p, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range []string{"12345", "67890", "abc"} {
-		if n, err := l.Write([]byte(s)); n != len(s) || err != nil {
-			t.Fatalf("write %d %v", n, err)
-		}
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatalf("second close: %v", err)
-	}
-	if n, err := l.Write([]byte("after")); n != 5 || err != nil {
-		t.Fatalf("write after close %d %v", n, err)
-	}
-	cur, _ := os.ReadFile(p)
-	prev, _ := os.ReadFile(p + ".1")
-	if string(cur) != "abc" || string(prev) != "1234567890" {
-		t.Fatalf("log %q, previous %q", cur, prev)
-	}
-	// A reopened log appends and counts what is already there.
-	l2, err := OpenLog(p, 5)
-	if err != nil {
-		t.Fatal(err)
-	}
-	l2.Write([]byte("de"))
-	l2.Write([]byte("f"))
-	l2.Close()
-	cur, _ = os.ReadFile(p)
-	prev, _ = os.ReadFile(p + ".1")
-	if string(cur) != "f" || string(prev) != "abcde" {
-		t.Fatalf("reopened log %q, previous %q", cur, prev)
-	}
-	if LogBytes != 8<<20 {
-		t.Fatalf("LogBytes %d", LogBytes)
-	}
 }
 
 func TestCharacterizeOutputWithoutListener(t *testing.T) {

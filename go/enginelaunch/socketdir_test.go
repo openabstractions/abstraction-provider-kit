@@ -177,6 +177,48 @@ func TestSweepRemovesStaleLaunchDirectories(t *testing.T) {
 	}
 }
 
+func TestSweepPreservesLaunchDirectoryWhenLockCannotBeRead(t *testing.T) {
+	switch runtime.GOOS {
+	case "windows", "linux", "darwin":
+	default:
+		t.Skip("fixture requires a supported launch directory lock")
+	}
+	parent := t.TempDir()
+	preserved := filepath.Join(parent, "00000001")
+	marker := filepath.Join(preserved, heldName)
+	if err := os.MkdirAll(marker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	receipt := filepath.Join(preserved, "receipt")
+	if err := os.WriteFile(receipt, []byte("retained launch data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(parent, "00000002")
+	if err := os.Mkdir(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := lockDir(stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.release(); err != nil {
+		t.Fatal(err)
+	}
+	errs := SweepSocketDirs(parent)
+	if len(errs) != 1 || errors.Unwrap(errs[0]) == nil || !strings.Contains(errs[0].Error(), preserved) {
+		t.Fatalf("sweep errors = %v, want the lock error for %s", errs, preserved)
+	}
+	if info, err := os.Lstat(marker); err != nil || !info.IsDir() {
+		t.Fatalf("the lock's uncertain name changed: %v", err)
+	}
+	if got, err := os.ReadFile(receipt); err != nil || string(got) != "retained launch data" {
+		t.Fatalf("the uncertain launch data changed: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the unheld stale directory remains: %v", err)
+	}
+}
+
 // INF-EL2: one check serves both transports. A socket engine (port 0) is
 // refused for a socket a loopback engine may hold; a loopback engine is
 // refused when its own listener is missing.
@@ -258,8 +300,8 @@ func TestSweepKeepsADirectoryItsProviderHolds(t *testing.T) {
 	if _, err := os.Lstat(starting.Dir); err != nil {
 		t.Fatalf("the sweep removed a held launch directory: %v", err)
 	}
-	if !held(starting.Dir) {
-		t.Fatal("a held launch directory reads free")
+	if locked, err := held(starting.Dir); err != nil || !locked {
+		t.Fatalf("a held launch directory reads held=%t, err=%v", locked, err)
 	}
 	if err := starting.Remove(); err != nil {
 		t.Fatal(err)
