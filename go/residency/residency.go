@@ -479,6 +479,16 @@ func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, acc
 	if detail != "" {
 		return refuse(loan.BorrowOutcomeUnavailable, detail)
 	}
+	// A borrow whose caller stopped waiting before its loan was made
+	// gives up a holding nobody borrows and no loan keeps: one it filled,
+	// or one it waited for while the fill ended. The engine that stopped
+	// waiting then reads the model alone.
+	lent := false
+	defer func() {
+		if !lent && ctx.Err() != nil {
+			l.giveUp(model, "the borrow that waited for it stopped waiting", true)
+		}
+	}()
 	defer l.unreserve(reserved)
 	// A holding given up while this borrow waited (a lost device, a chunk
 	// that could not be repaired) is filled again once.
@@ -503,6 +513,9 @@ func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, acc
 			// A borrower that takes no promise is lent filled parts.
 			err = l.waitFills(ctx, h)
 		}
+		if err == nil && ctx.Err() != nil {
+			return refuse(loan.BorrowOutcomeBusy, "the borrow stopped waiting")
+		}
 		if err == nil {
 			if result := l.checkBorrow(ctx, c.Program, h); result != nil {
 				return *result
@@ -510,6 +523,7 @@ func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, acc
 			var result loan.BorrowResult
 			result, err = l.lend(c, h, launch, resourceLease, reserved, device, promise, giveUpAfter)
 			if err == nil {
+				lent = true
 				return result
 			}
 		}
@@ -677,12 +691,9 @@ func (l *Lender) holding(ctx context.Context, model string, device, promise bool
 		// sees it stopped (errGivenUp) and starts a new one.
 		l.mu.Lock()
 		h.waiters--
-		stops := false
-		select {
-		case <-h.ready:
-		default:
-			stops = h.waiters == 0
-		}
+		// The fill's end is decided under the same lock: placed or gone
+		// is a fill that ended.
+		stops := h.waiters == 0 && !h.placed && !h.gone
 		if stops {
 			h.abandon()
 		}
@@ -774,6 +785,11 @@ func (l *Lender) fillHolding(h *holding) {
 	l.mu.Lock()
 	if err == nil {
 		err = form.failed()
+	}
+	// The last waiter gives the fill up under this lock: a fill it gave up
+	// as its last part was read is freed, never left resident for nobody.
+	if err == nil && h.fill.Err() != nil {
+		err = fmt.Errorf("%w: its fill stopped: %v", errGivenUp, h.fill.Err())
 	}
 	gone := h.gone
 	switch {
