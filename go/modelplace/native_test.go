@@ -3,6 +3,7 @@ package modelplace
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +26,11 @@ func TestNativeSetFolderEntryAndMissingParents(t *testing.T) {
 		if p == filepath.Join(root, "new", "missing", "weights") {
 			want = filepath.Join(root, "new")
 		}
-		if got := SetFolderOf(root, p); got != want {
+		// The answer carries the folder's physical spelling, which differs
+		// from a short-name temporary path such as RUNNER~1, so the test
+		// compares the folders themselves.
+		got := SetFolderOf(root, p)
+		if !sameFolder(got, want) {
 			t.Errorf("SetFolderOf(%q)=%q want %q", p, got, want)
 		}
 	}
@@ -38,4 +43,18 @@ func TestNativeSetFolderEntryAndMissingParents(t *testing.T) {
 	if ok, err := AdoptModelFolder(set, file, nil); ok || err == nil {
 		t.Fatalf("selected ordinary file must reach protection refusal: %v %v", ok, err)
 	}
+}
+
+func sameFolder(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	ai, aerr := os.Stat(a)
+	bi, berr := os.Stat(b)
+	if aerr == nil && berr == nil {
+		return os.SameFile(ai, bi)
+	}
+	// An absent folder is the same when its name and its parent match.
+	return aerr != nil && berr != nil && strings.EqualFold(filepath.Base(a), filepath.Base(b)) &&
+		filepath.Dir(a) != a && sameFolder(filepath.Dir(a), filepath.Dir(b))
 }

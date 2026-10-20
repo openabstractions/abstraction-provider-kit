@@ -66,7 +66,15 @@ func testEndpoint(t *testing.T, name string) string {
 	if runtime.GOOS == "windows" {
 		return fmt.Sprintf(`\\.\pipe\providerhost-%s-%d-%d`, name, os.Getpid(), time.Now().UnixNano())
 	}
-	return filepath.Join(privatetest.Dir(t), name+".sock")
+	// A Unix address holds about 104 bytes, and a test's temporary folder
+	// under the macOS per-user folder is longer, so the endpoint lives in a
+	// short private folder.
+	dir, err := os.MkdirTemp("/tmp", "ph")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return filepath.Join(dir, name+".sock")
 }
 
 // A managed engine's host declares exactly its profiles, and each audio

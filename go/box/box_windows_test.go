@@ -83,6 +83,9 @@ type fixture struct {
 
 func newFixture(t *testing.T) fixture {
 	t.Helper()
+	if err := refuseElevated(); err != nil {
+		t.Skipf("boxes open only from a process that is not elevated: %v", err)
+	}
 	base := t.TempDir()
 	f := fixture{root: filepath.Join(base, "boxes"), workspace: filepath.Join(base, "ws"), other: filepath.Join(base, "other"), bin: filepath.Join(base, "bin")}
 	for _, dir := range []string{f.workspace, f.other, f.bin} {

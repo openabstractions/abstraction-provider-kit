@@ -138,6 +138,10 @@ func boundaries() {
 	}
 	child := exec.Command(os.Args[0])
 	child.Env = append(os.Environ(), "OA_SANDBOX_CHILD=tcp")
+	// Pipes for the unused streams: without them os/exec opens NUL, which
+	// the hosted Windows Server runner denies to the contained process.
+	child.Stdin = strings.NewReader("")
+	child.Stderr = io.Discard
 	if b, err := child.Output(); err != nil {
 		out["child"] = "failed: " + err.Error()
 	} else {

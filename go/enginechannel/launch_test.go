@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/openabstractions/abstraction-provider-kit/go/abstraction/provider/engine/base"
@@ -62,10 +63,7 @@ func BuildEngine(t *testing.T, source string) string {
 	if cxx == "" {
 		t.Skip("C++ unavailable")
 	}
-	flat, err := filepath.Abs(privateInput(t, "../../.."))
-	if err != nil {
-		t.Fatal(err)
-	}
+	flat := besideRepository(t)
 	exe := filepath.Join(t.TempDir(), "engine")
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -82,4 +80,21 @@ func BuildEngine(t *testing.T, source string) string {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	return exe
+}
+
+// besideRepository is the folder that holds this repository's checkout and
+// its siblings: the private workspace's flat folder, or the folder CI checks
+// the required siblings out into beside a published repository. It is the
+// parent of the repository that holds this module's go.mod.
+func besideRepository(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("go", "env", "GOMOD").Output()
+	if err != nil {
+		t.Fatalf("go env GOMOD: %v", err)
+	}
+	gomod := strings.TrimSpace(string(out))
+	if gomod == "" || gomod == os.DevNull {
+		t.Fatal("this package is outside a module")
+	}
+	return filepath.Dir(filepath.Dir(filepath.Dir(gomod)))
 }

@@ -11,7 +11,7 @@ import (
 )
 
 func TestNativeSetFolderWalksLinkBeforeDotDot(t *testing.T) {
-	root := t.TempDir()
+	root := physicalTempDir(t)
 	set := filepath.Join(root, "physical")
 	if err := os.MkdirAll(filepath.Join(set, "nested"), 0o700); err != nil {
 		t.Fatal(err)
@@ -27,7 +27,7 @@ func TestNativeSetFolderWalksLinkBeforeDotDot(t *testing.T) {
 }
 
 func TestAdoptModelFolderKeepsAdmittedRootAcrossProtection(t *testing.T) {
-	base := t.TempDir()
+	base := physicalTempDir(t)
 	root, replacement := filepath.Join(base, "root"), filepath.Join(base, "replacement")
 	sentinel := filepath.Join(base, "sentinel")
 	for _, p := range []string{filepath.Join(root, "set"), filepath.Join(replacement, "set"), sentinel} {
@@ -70,4 +70,15 @@ func TestAdoptModelFolderKeepsAdmittedRootAcrossProtection(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0o666 {
 		t.Fatalf("replacement fixture changed: stat=%v error=%v", st, err)
 	}
+}
+
+// physicalTempDir is a temporary folder spelled without links, as the walk
+// reports it: macOS keeps temporary folders under the /var link.
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
