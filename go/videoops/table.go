@@ -679,8 +679,8 @@ func (t *Table) run(op *Op) {
 		return
 	}
 	defer end()
-	// Standby may have begun during the load: ask again before the first
-	// dispatch (RES-G5).
+	// The driver may have reset during the load: ask again before the first
+	// dispatch (RES-G4).
 	if gpu := t.opts.GPU; gpu != nil {
 		if word := t.admitGPU(ctx, gpu, op); word != "" {
 			t.Finish(op, wire.VideoStateFailed, word, nil)
@@ -690,18 +690,16 @@ func (t *Table) run(op *Op) {
 	t.kind.Run(ctx, op)
 }
 
-// GPUWait is how often a queued video or image asks again while the machine
-// is in standby or the driver is coming back.
+// GPUWait is how often a queued video or image asks again while the driver
+// is coming back.
 const GPUWait = time.Second
 
-// admitGPU waits while the machine is in Modern Standby or the driver is
-// coming back from a reset, and returns the word that ends op otherwise: a
-// quarantined or known-bad request, or a cancel (RES-G3..RES-G5). It returns
-// "" once op may run.
+// admitGPU waits while the driver is coming back from a reset, and returns
+// the word that ends op otherwise: a quarantined or known-bad request, or a
+// cancel (RES-G3, RES-G4). It returns "" once op may run.
 //
 // The wait lasts as long as ctx: its deadline, or its cancel when it has
-// none. When ctx ends, op ends with the guard's word, gpu:standby while the
-// PC sleeps.
+// none. When ctx ends, op ends with the guard's word, gpu:resetting.
 func (t *Table) admitGPU(ctx context.Context, gpu *gpufault.Guard, op *Op) string {
 	for {
 		err := gpu.AdmitRequest(ctx, op.fp)
@@ -709,7 +707,7 @@ func (t *Table) admitGPU(ctx context.Context, gpu *gpufault.Guard, op *Op) strin
 		if !errors.As(err, &refused) {
 			return ""
 		}
-		if refused.Word != gpufault.WordStandby && refused.Word != gpufault.WordResetting {
+		if refused.Word != gpufault.WordResetting {
 			return refused.Word
 		}
 		t.SetState(op, wire.VideoStateQueued, 1)

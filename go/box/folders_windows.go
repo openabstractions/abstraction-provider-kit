@@ -5,10 +5,11 @@ package box
 import (
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/openabstractions/abstraction-storage/go/layout"
 	"golang.org/x/sys/windows"
+
+	identity "github.com/openabstractions/abstraction-identity"
 )
 
 // dataFolders are the account's roaming and local application data folders:
@@ -34,7 +35,7 @@ func dataFolders() (roaming, local []string, err error) {
 
 // addFolder appends folder unless list holds its spelling, ignoring case.
 func addFolder(list []string, folder string) []string {
-	if folder == "" || !filepath.IsAbs(folder) || slices.ContainsFunc(list, func(f string) bool { return strings.EqualFold(f, filepath.Clean(folder)) }) {
+	if folder == "" || !filepath.IsAbs(folder) || slices.ContainsFunc(list, func(f string) bool { return identity.SamePathName(f, filepath.Clean(folder)) }) {
 		return list
 	}
 	return append(list, filepath.Clean(folder))

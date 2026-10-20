@@ -138,11 +138,12 @@ pub enum EngineBindingKind {
     HttpInherited,
     Loopback,
     HttpPath,
+    OaEngine,
 }
 
 impl EngineBindingKind {
     /// Every member, in declaration order.
-    pub const ALL: [Self; 4] = [Self::OaIpc, Self::HttpInherited, Self::Loopback, Self::HttpPath];
+    pub const ALL: [Self; 5] = [Self::OaIpc, Self::HttpInherited, Self::Loopback, Self::HttpPath, Self::OaEngine];
 
     /// The member's name on the wire.
     pub fn as_str(self) -> &'static str {
@@ -151,6 +152,7 @@ impl EngineBindingKind {
             Self::HttpInherited => "http-inherited",
             Self::Loopback => "loopback",
             Self::HttpPath => "http-path",
+            Self::OaEngine => "oa-engine",
         }
     }
 
@@ -161,6 +163,7 @@ impl EngineBindingKind {
             "http-inherited" => Some(Self::HttpInherited),
             "loopback" => Some(Self::Loopback),
             "http-path" => Some(Self::HttpPath),
+            "oa-engine" => Some(Self::OaEngine),
             _ => None,
         }
     }
@@ -422,13 +425,13 @@ impl ::std::cmp::PartialEq<&str> for Processor {
 
 pub const MAX_MANIFEST_BYTES: i32 = 1048576;
 
-/// How the engine is reached. kind is oa-ipc, http-inherited, http-path or
-/// loopback; kit, when present, names the reviewed kit binding whose launch and
-/// request checks apply. A package without kit gets the generic checks of the
-/// contracts it serves. reason says why the engine is reached on an interim or
-/// legacy binding, as one sentence a person reads in the engine's Technical
-/// details. It is required for http-inherited, http-path and loopback, and
-/// refused for oa-ipc.
+/// How the engine is reached. kind is oa-ipc, oa-engine, http-inherited,
+/// http-path or loopback; kit, when present, names the reviewed kit binding
+/// whose launch and request checks apply. A package without kit gets the
+/// generic checks of the contracts it serves. reason says why the engine is
+/// reached on an interim or legacy binding, as one sentence a person reads in
+/// the engine's Technical details. It is required for http-inherited, http-path
+/// and loopback, and refused for oa-ipc and oa-engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineBinding {
     pub kind: EngineBindingKind,
@@ -524,10 +527,10 @@ pub struct EngineResources {
 
 /// One engine package's manifest, the package's oa-engine.json (provider kit
 /// KIT-PK1). name, version and publisher identify the package. serves names the
-/// capability contracts the engine serves by wire name, as registration
-/// declares them. binding says how it is reached, builds pins its files per
-/// platform and backend, arguments and parts shape its launch, resources what
-/// the launch leases, and profile holds the kit binding's options.
+/// services the engine serves by wire name, as its registration lists them.
+/// binding says how it is reached, builds pins its files per platform and
+/// backend, arguments and parts shape its launch, resources what the launch
+/// leases, and profile holds the kit binding's options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineManifest {
     pub name: ::std::string::String,

@@ -67,7 +67,7 @@ func TestAdmissionHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	var known []Entry
-	for deadline := time.After(10 * time.Second); len(known) == 0; {
+	for deadline := time.After(holderSeesBoxWait); len(known) == 0; {
 		select {
 		case known = <-seen:
 		case <-deadline:
@@ -127,7 +127,7 @@ func TestASlowRuntimeAdmitsBeforeTheBoxRuns(t *testing.T) {
 	held := make(chan *AdmissionHold, 1)
 	go func() {
 		// Past the second a start used to give a lock that was not there.
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(slowRuntimeDelay)
 		h, err := HoldAdmission(root)
 		if err != nil {
 			t.Error(err)
@@ -174,7 +174,7 @@ func TestAStoppedRuntimeEndsTheWait(t *testing.T) {
 	gone := make(chan struct{})
 	runtime := func(context.Context) <-chan struct{} { return gone }
 	go func() {
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(runtimeStopDelay)
 		h.mu.Lock()
 		windows.CloseHandle(h.lock)
 		h.lock = 0
@@ -190,3 +190,15 @@ func TestAStoppedRuntimeEndsTheWait(t *testing.T) {
 		t.Fatal("the start waited for its budget")
 	}
 }
+
+// holderSeesBoxWait bounds the folder watch's report of one new box. The watch
+// reports within milliseconds; 10 s covers a loaded machine with a wide margin.
+const holderSeesBoxWait = 10 * time.Second
+
+// slowRuntimeDelay is past the one second a start once gave a lock that was not
+// there yet, with half a second of margin. It is the case's input, not a limit.
+const slowRuntimeDelay = 1500 * time.Millisecond
+
+// runtimeStopDelay lets the start begin its wait before the runtime stops.
+// It is the case's input, not a limit.
+const runtimeStopDelay = 300 * time.Millisecond

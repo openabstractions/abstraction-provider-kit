@@ -30,6 +30,7 @@ enum class EngineBindingKind : std::int32_t {
     HttpInherited = 2,
     Loopback = 3,
     HttpPath = 4,
+    OaEngine = 5,
 };
 
 // The member's name on the wire; empty for a value that names no member.
@@ -39,6 +40,7 @@ inline constexpr std::string_view wire_name(EngineBindingKind value) {
         case EngineBindingKind::HttpInherited: return "http-inherited";
         case EngineBindingKind::Loopback: return "loopback";
         case EngineBindingKind::HttpPath: return "http-path";
+        case EngineBindingKind::OaEngine: return "oa-engine";
     }
     return {};
 }
@@ -49,6 +51,7 @@ inline std::optional<EngineBindingKind> parse_engine_binding_kind(std::string_vi
     if (name == "http-inherited") return EngineBindingKind::HttpInherited;
     if (name == "loopback") return EngineBindingKind::Loopback;
     if (name == "http-path") return EngineBindingKind::HttpPath;
+    if (name == "oa-engine") return EngineBindingKind::OaEngine;
     return std::nullopt;
 }
 
@@ -58,7 +61,7 @@ inline constexpr bool operator!=(EngineBindingKind value, std::string_view name)
 inline constexpr bool operator==(std::string_view name, EngineBindingKind value) { return wire_name(value) == name; }
 inline constexpr bool operator!=(std::string_view name, EngineBindingKind value) { return wire_name(value) != name; }
 
-inline const std::vector<std::string> kEngineBindingKindNames = {"oa-ipc", "http-inherited", "loopback", "http-path"};
+inline const std::vector<std::string> kEngineBindingKindNames = {"oa-ipc", "http-inherited", "loopback", "http-path", "oa-engine"};
 
 enum class Kit : std::int32_t {
     Llamacpp = 1,
@@ -226,13 +229,13 @@ inline const std::vector<std::string> kProcessorNames = {"gpu", "cpu", "npu"};
 
 inline constexpr std::int32_t kMaxManifestBytes = 1048576;
 
-// How the engine is reached. kind is oa-ipc, http-inherited, http-path or
-// loopback; kit, when present, names the reviewed kit binding whose launch and
-// request checks apply. A package without kit gets the generic checks of the
-// contracts it serves. reason says why the engine is reached on an interim or
-// legacy binding, as one sentence a person reads in the engine's Technical
-// details. It is required for http-inherited, http-path and loopback, and
-// refused for oa-ipc.
+// How the engine is reached. kind is oa-ipc, oa-engine, http-inherited,
+// http-path or loopback; kit, when present, names the reviewed kit binding
+// whose launch and request checks apply. A package without kit gets the generic
+// checks of the contracts it serves. reason says why the engine is reached on
+// an interim or legacy binding, as one sentence a person reads in the engine's
+// Technical details. It is required for http-inherited, http-path and loopback,
+// and refused for oa-ipc and oa-engine.
 struct EngineBinding {
     EngineBindingKind kind{};
     std::optional<Kit> kit;
@@ -320,8 +323,8 @@ struct EngineResources {
 
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
-// capability contracts the engine serves by wire name, as registration declares
-// them. binding says how it is reached, builds pins its files per platform and
+// services the engine serves by wire name, as its registration lists them.
+// binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
 // leases, and profile holds the kit binding's options.
 struct EngineManifest {

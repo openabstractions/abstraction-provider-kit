@@ -29,5 +29,5 @@ require (
 	github.com/openabstractions/abstraction-job/go v0.9.0
 	github.com/openabstractions/abstraction-model/identity v0.9.0 // indirect
 	github.com/openabstractions/abstraction-router/go v0.9.0
-	github.com/openabstractions/abstraction-watch/go v0.9.0 // indirect
+	github.com/openabstractions/abstraction-watch/go v0.9.0
 )

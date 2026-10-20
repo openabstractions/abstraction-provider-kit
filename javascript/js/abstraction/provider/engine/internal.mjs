@@ -99,6 +99,7 @@ export const EngineBindingKind = Object.freeze({
   HttpInherited: "http-inherited",
   Loopback: "loopback",
   HttpPath: "http-path",
+  OaEngine: "oa-engine",
 });
 
 export const Kit = Object.freeze({
@@ -143,7 +144,7 @@ function writeEngineBinding(out, v, depth) {
   { const n = ENC.encode(v.reason).length; if (n > 256) throw new Refusal("bad_value",0); }
   if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw new Refusal("bad_value",0);
     if (typeof v.kind !== "string") throw new Refusal("wrong_type",0);
-    if (v.kind !== "oa-ipc" && v.kind !== "http-inherited" && v.kind !== "loopback" && v.kind !== "http-path") { throw new Refusal("bad_enum",0); }
+    if (v.kind !== "oa-ipc" && v.kind !== "http-inherited" && v.kind !== "loopback" && v.kind !== "http-path" && v.kind !== "oa-engine") { throw new Refusal("bad_enum",0); }
     if (v.kit !== null) {
     if (typeof v.kit !== "string") throw new Refusal("wrong_type",0);
     if (v.kit !== "llamacpp" && v.kit !== "sdcpp" && v.kit !== "whispercpp" && v.kit !== "kokoro" && v.kit !== "torch") { throw new Refusal("bad_enum",0); }
@@ -929,13 +930,13 @@ function readList(r, elem) {
   return out;
 }
 
-// How the engine is reached. kind is oa-ipc, http-inherited, http-path or
-// loopback; kit, when present, names the reviewed kit binding whose launch and
-// request checks apply. A package without kit gets the generic checks of the
-// contracts it serves. reason says why the engine is reached on an interim or
-// legacy binding, as one sentence a person reads in the engine's Technical
-// details. It is required for http-inherited, http-path and loopback, and
-// refused for oa-ipc.
+// How the engine is reached. kind is oa-ipc, oa-engine, http-inherited,
+// http-path or loopback; kit, when present, names the reviewed kit binding
+// whose launch and request checks apply. A package without kit gets the generic
+// checks of the contracts it serves. reason says why the engine is reached on
+// an interim or legacy binding, as one sentence a person reads in the engine's
+// Technical details. It is required for http-inherited, http-path and loopback,
+// and refused for oa-ipc and oa-engine.
 export function newEngineBinding() {
   return { kind: "", kit: null, reason: "" };
 }
@@ -995,8 +996,8 @@ export function newEngineResources() {
 
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
-// capability contracts the engine serves by wire name, as registration declares
-// them. binding says how it is reached, builds pins its files per platform and
+// services the engine serves by wire name, as its registration lists them.
+// binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
 // leases, and profile holds the kit binding's options.
 export function newEngineManifest() {
@@ -1045,7 +1046,7 @@ function readEngineBinding(r) {
   if (((seen & 1) >>> 0) !== 1) throw r.refuse("missing_field");
   { const n = ENC.encode(v.reason).length; if (n > 256) throw r.refuse("bad_value"); }
   if (/[\u0000-\u001f\u007f-\u009f]/.test(v.reason)) throw r.refuse("bad_value");
-    if (v.kind !== "oa-ipc" && v.kind !== "http-inherited" && v.kind !== "loopback" && v.kind !== "http-path") { throw r.refuse("bad_enum"); }
+    if (v.kind !== "oa-ipc" && v.kind !== "http-inherited" && v.kind !== "loopback" && v.kind !== "http-path" && v.kind !== "oa-engine") { throw r.refuse("bad_enum"); }
     if (v.kit !== null) {
     if (v.kit !== "llamacpp" && v.kit !== "sdcpp" && v.kit !== "whispercpp" && v.kit !== "kokoro" && v.kit !== "torch") { throw r.refuse("bad_enum"); }
     }

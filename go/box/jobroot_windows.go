@@ -5,7 +5,6 @@ package box
 import (
 	"encoding/json"
 	"path/filepath"
-	"strings"
 	"time"
 	"unsafe"
 
@@ -179,7 +178,7 @@ func withInitialProcess(launcher, job, peer windows.Handle, initial jobRootRecor
 	_, peerLive := rootProcessTimes(peer)
 	_, rootLive := rootProcessTimes(process)
 	current, err := processImage(process)
-	if !launcherLive || !peerLive || !rootLive || err != nil || !strings.EqualFold(current, program) ||
+	if !launcherLive || !peerLive || !rootLive || err != nil || !identity.SamePathName(current, program) ||
 		!processInJob(process, job) || !processInJob(peer, job) {
 		return ErrJobRootUnavailable
 	}

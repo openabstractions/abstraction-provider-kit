@@ -217,6 +217,10 @@ type Spec struct {
 	// these handles and its standard streams. Other platforms refuse a nonempty
 	// list; no descriptor remapping or model-supplied handle selection occurs.
 	Inherit []uintptr
+	// Files are descriptors the engine receives from 3 up outside Windows,
+	// such as the engine channel's two pipe ends (enginechannel.Handoff).
+	// Windows refuses them; it passes Inherit instead.
+	Files []*os.File
 	// Engine and Model name the start in its exit record; Exited, when
 	// set, receives that record once the engine's tree has ended
 	// (KIT-P3). Provider names the provider in the record and its log line.

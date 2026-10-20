@@ -12,6 +12,7 @@ import (
 	"github.com/openabstractions/abstraction-identity/listen"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	storage "github.com/openabstractions/abstraction-storage/go"
+	lend2 "github.com/openabstractions/abstraction-storage/go/abstraction/storage/lend2"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
 )
 
@@ -165,9 +166,11 @@ func (h *Host) Serve(ctx context.Context) error {
 				// The handler runs until the caller's timeout_ms or its close,
 				// and a caller past either reads no reply.
 				ctx, done := loan.CallContext(call.WaitContext(), call.Frame)
-				dispatcher := loan.BorrowingDispatcher{Handler: &receiver{host: h, call: call, ctx: ctx}}
+				r := &receiver{host: h, call: call, ctx: ctx}
+				dispatcher := loan.BorrowingDispatcher{Handler: r}
+				lendDispatcher := lend2.LendingDispatcher{Handler: lendReceiver{r}}
 				var reply []byte
-				reply, err = loan.ServeEndpoint(call.Frame, describedProgram, "", &dispatcher)
+				reply, err = loan.ServeEndpoint(call.Frame, describedProgram, "", &dispatcher, &lendDispatcher)
 				if err == nil {
 					if err = ctx.Err(); err == nil {
 						err = call.Reply(reply)
@@ -259,4 +262,55 @@ func (r *receiver) Loans(continuation string, limit int64) (loan.LoanPage, error
 		return loan.LoanPage{Outcome: loan.LoansOutcomeForbidden, Loans: []loan.Loan{}}, err
 	}
 	return r.host.lender.Loans(Caller{Program: program}, continuation, limit), nil
+}
+
+// lendReceiver answers lend@2 on the same endpoint and ledger as loan@1.
+type lendReceiver struct{ *receiver }
+
+func (r lendReceiver) Lend(store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string) (lend2.LendResult, error) {
+	peer, caller, forbidden, err := r.admit()
+	if err != nil || forbidden {
+		return lendRefuse(lend2.LendOutcomeForbidden, "another account's program"), lendServiceError(err)
+	}
+	c := Caller{Program: caller}
+	b, err := openBorrower(peer)
+	if err == nil {
+		defer b.Close()
+		c.Process = b
+	} else if r.host.OnError != nil {
+		r.host.OnError(err)
+	}
+	ctx, image := withBorrowerImage(r.ctx, b, r.host.lender.opts.Logf)
+	ctx = context.WithValue(ctx, borrowPeerKey{}, boundBorrower{peer: peer, recheck: r.call.Recheck})
+	result := r.host.lender.Lend(ctx, c, store, object, program, accepts, devices, resourceLease)
+	if image.refused.Load() && result.Outcome == lend2.LendOutcomeNotPermitted {
+		result.Detail = borrowerSignatureDetail
+		result.Refusal = &rights.RefusalDetail{Source: rights.RefusalSourceIdentity, Decision: rights.RefusalDecisionDenied, Ask: rights.RefusalAskNone, Action: storage.BorrowAction}
+	}
+	return result, nil
+}
+
+func (r lendReceiver) Return(id string) (lend2.ReturnResult, error) {
+	_, program, forbidden, err := r.admit()
+	if err != nil || forbidden {
+		return lend2.ReturnResult{Outcome: lend2.ReturnOutcomeForbidden, Detail: "another account's program"}, lendServiceError(err)
+	}
+	return r.host.lender.ReturnLoan(Caller{Program: program}, id), nil
+}
+
+func (r lendReceiver) Loans(continuation string, limit int64) (lend2.LoanPage, error) {
+	_, program, forbidden, err := r.admit()
+	if err != nil || forbidden {
+		return lend2.LoanPage{Outcome: lend2.LoansOutcomeForbidden, Loans: []lend2.Loan{}}, lendServiceError(err)
+	}
+	return r.host.lender.LoansV2(Caller{Program: program}, continuation, limit), nil
+}
+
+// lendServiceError spells admit's loan@1 service error in lend@2's words.
+func lendServiceError(err error) error {
+	var e *loan.ServiceError
+	if errors.As(err, &e) {
+		return &lend2.ServiceError{Code: lend2.ServiceErrorCode(e.Code)}
+	}
+	return err
 }

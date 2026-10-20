@@ -3,7 +3,7 @@ namespace * abstraction.provider.engine
 // designs/0.9.0/engine-adoption.md section 3.3; architect rulings 2026-11-24
 // item 46, point 3, as item 47 amends it). An engine package carries one
 // EngineManifest in its oa-engine.json. The manifest is modality-neutral:
-// serves names the capability contracts, parts the model set's shape.
+// serves names the services, parts the model set's shape.
 encoding json { escape="minimal" indent="2" map_keys="utf8-bytes" numbers="integer-decimal" opaque="verbatim" terminator="newline" duplicate_keys="refuse" depth_limit="64" }
 refusal {
  1: malformed(stage="grammar")
@@ -33,14 +33,17 @@ typedef string CostUnit(length="1..64",pattern="ascii_name")
 // One command-line word.
 typedef string ArgumentWord(length="1..1024",pattern="no_control")
 
-// EngineBindingKind is how the engine is reached (ruling 47, choice 17): oa-ipc
-// serves the declared contracts over OA's frame protocol on the inherited
+// EngineBindingKind is how the engine is reached: oa-ipc
+// serves the registered services over OA's frame protocol on the inherited
 // endpoint, http-inherited serves HTTP on that endpoint until the engine's
 // IPC server lands, and loopback is the legacy kind for closed engines.
 // http-path: the engine binds an AF_UNIX path in INF-EL2's launch folder and
 // serves HTTP there; the launcher binds each connection to the engine's tree
 // with BindUnixServer. Interim, for a reviewed llamacpp build alone.
-enum EngineBindingKind { 1: oa_ipc(wire="oa-ipc") 2: http_inherited(wire="http-inherited") 3: loopback 4: http_path(wire="http-path") }(unknown="refuse",reader="act")
+// oa-engine: the engine serves the engine interface's handlers through OA's
+// engine SDK on the channel its launcher hands it in ABSTRACTION_ENGINE
+// (KIT-EI5).
+enum EngineBindingKind { 1: oa_ipc(wire="oa-ipc") 2: http_inherited(wire="http-inherited") 3: loopback 4: http_path(wire="http-path") 5: oa_engine(wire="oa-engine") }(unknown="refuse",reader="act")
 // Kit names the reviewed kit binding whose launch and request checks the
 // launcher applies.
 enum Kit { 1: llamacpp 2: sdcpp 3: whispercpp 4: kokoro 5: torch }(unknown="refuse",reader="act")
@@ -48,7 +51,7 @@ enum Kit { 1: llamacpp 2: sdcpp 3: whispercpp 4: kokoro 5: torch }(unknown="refu
 enum EngineBackend { 1: vulkan 2: hip 3: cuda 4: metal 5: cpu 6: npu }(unknown="refuse",reader="act")
 // LoanKind is one way a part reaches the engine, as loan.thrift's Delivery
 // and DeviceHandle spell it, or path: a read-only grant on the verified
-// files (ruling 47, choice 20).
+// files.
 enum LoanKind { 1: mapping 2: bytes 3: device_vk_nt(wire="device:vk_nt") 4: device_vk_fd(wire="device:vk_fd") 5: device_hip_ipc(wire="device:hip_ipc") 6: device_cuda_vmm(wire="device:cuda_vmm") 7: device_d3d12_heap(wire="device:d3d12_heap") 8: device_dmabuf(wire="device:dmabuf") 9: device_metal_shared(wire="device:metal_shared") 10: path }(unknown="refuse",reader="act")
 // Processor is the device whose memory a launch leases.
 enum Processor { 1: gpu 2: cpu 3: npu }(unknown="refuse",reader="act")
@@ -57,7 +60,7 @@ struct EngineBinding {
  1: required EngineBindingKind kind
  2: optional Kit kit(omit="absent")
  3: optional string reason(length="..256",pattern="no_control",omit="zero")
-}(unknown_fields="refuse",doc="How the engine is reached. kind is oa-ipc, http-inherited, http-path or loopback; kit, when present, names the reviewed kit binding whose launch and request checks apply. A package without kit gets the generic checks of the contracts it serves. reason says why the engine is reached on an interim or legacy binding, as one sentence a person reads in the engine's Technical details. It is required for http-inherited, http-path and loopback, and refused for oa-ipc.")
+}(unknown_fields="refuse",doc="How the engine is reached. kind is oa-ipc, oa-engine, http-inherited, http-path or loopback; kit, when present, names the reviewed kit binding whose launch and request checks apply. A package without kit gets the generic checks of the contracts it serves. reason says why the engine is reached on an interim or legacy binding, as one sentence a person reads in the engine's Technical details. It is required for http-inherited, http-path and loopback, and refused for oa-ipc and oa-engine.")
 
 struct PackageFile {
  1: required FileName path
@@ -124,4 +127,4 @@ struct EngineManifest {
  8: required list<PartShape> parts(length="..32")
  9: optional EngineResources resources(omit="absent")
  10: optional map<ProfileKey,json> profile(length="..64",omit="zero")
-}(document="true",unknown_fields="refuse",doc="One engine package's manifest, the package's oa-engine.json (provider kit KIT-PK1). name, version and publisher identify the package. serves names the capability contracts the engine serves by wire name, as registration declares them. binding says how it is reached, builds pins its files per platform and backend, arguments and parts shape its launch, resources what the launch leases, and profile holds the kit binding's options.")
+}(document="true",unknown_fields="refuse",doc="One engine package's manifest, the package's oa-engine.json (provider kit KIT-PK1). name, version and publisher identify the package. serves names the services the engine serves by wire name, as its registration lists them. binding says how it is reached, builds pins its files per platform and backend, arguments and parts shape its launch, resources what the launch leases, and profile holds the kit binding's options.")

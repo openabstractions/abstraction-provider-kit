@@ -46,6 +46,7 @@ func Start(spec Spec) (*Process, error) {
 	// working folder: llama.cpp's backend loader also loads backend libraries
 	// from the working directory.
 	cmd.Dir = spec.Dir
+	cmd.ExtraFiles = spec.Files
 	if cmd.Dir == "" {
 		cmd.Dir = filepath.Dir(spec.Program)
 	}

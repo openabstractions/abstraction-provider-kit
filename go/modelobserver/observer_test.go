@@ -33,16 +33,16 @@ func TestObserverNegativeSnapshotRequiresSameProductOwner(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { requests.Add(1); w.Write([]byte(`{"data":[]}`)) }))
 	defer server.Close()
 	host := router.LMStudio(server.URL)
-	host.DeclaredBy = router.DeclaredByLMStudio
+	host.DeclaredBy = "lmstudio"
 	at := time.Now().Add(-10 * time.Second)
-	for _, owner := range []string{router.DeclaredByLMStudio, "operator"} {
+	for _, owner := range []string{"lmstudio", "operator"} {
 		t.Run(owner, func(t *testing.T) {
 			before := requests.Load()
 			snapshot := func() ([]router.HostState, time.Time) {
 				return []router.HostState{{Host: host.Name, Base: host.Base, Wire: host.Wire, DeclaredBy: owner}}, at
 			}
 			got, observed := Observe(t.Context(), []*router.Host{host}, snapshot, 30*time.Second)
-			if owner == router.DeclaredByLMStudio {
+			if owner == "lmstudio" {
 				if len(got) != 0 || !observed.Equal(at) || requests.Load() != before {
 					t.Fatalf("same-owner negative cache changed: %+v %v", got, observed)
 				}
@@ -180,7 +180,7 @@ func TestObserverUnsupportedPresenceIsExplicitAndRequiresLiveServer(t *testing.T
 func TestObserverUnverifiedReadEndsWithTheObservation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case <-time.After(2100 * time.Millisecond):
+		case <-time.After(pastListingBudget):
 			w.Write([]byte(`{"data":[]}`))
 		case <-r.Context().Done():
 		}
@@ -333,3 +333,7 @@ func observerTestWait(t *testing.T) time.Duration {
 	}
 	return 10 * time.Minute
 }
+
+// pastListingBudget answers 100 ms after the router's own 2 s listing budget.
+// It is the case's input, not a limit.
+const pastListingBudget = 2100 * time.Millisecond

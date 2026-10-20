@@ -184,6 +184,7 @@ const (
 	EngineBindingKindHTTPInherited EngineBindingKind = 2
 	EngineBindingKindLoopback      EngineBindingKind = 3
 	EngineBindingKindHTTPPath      EngineBindingKind = 4
+	EngineBindingKindOAEngine      EngineBindingKind = 5
 )
 
 // String returns v's exact wire word, or the empty string for an invalid value.
@@ -203,6 +204,8 @@ func (v EngineBindingKind) WireName() (string, bool) {
 		return "loopback", true
 	case EngineBindingKindHTTPPath:
 		return "http-path", true
+	case EngineBindingKindOAEngine:
+		return "oa-engine", true
 	}
 	return "", false
 }
@@ -218,6 +221,8 @@ func ParseEngineBindingKind(word string) (EngineBindingKind, bool) {
 		return EngineBindingKindLoopback, true
 	case "http-path":
 		return EngineBindingKindHTTPPath, true
+	case "oa-engine":
+		return EngineBindingKindOAEngine, true
 	}
 	return EngineBindingKind(0), false
 }
@@ -275,7 +280,7 @@ func (v *EngineBindingKind) UnmarshalJSON(data []byte) error {
 
 // EngineBindingKindValues returns every member of EngineBindingKind in declaration order, in a new slice.
 func EngineBindingKindValues() []EngineBindingKind {
-	return []EngineBindingKind{EngineBindingKindOAIPC, EngineBindingKindHTTPInherited, EngineBindingKindLoopback, EngineBindingKindHTTPPath}
+	return []EngineBindingKind{EngineBindingKindOAIPC, EngineBindingKindHTTPInherited, EngineBindingKindLoopback, EngineBindingKindHTTPPath, EngineBindingKindOAEngine}
 }
 
 // IsKnown reports whether v is a declared member of EngineBindingKind.
@@ -777,13 +782,13 @@ func (v Processor) Known() bool {
 
 const MaxManifestBytes int32 = 1048576
 
-// How the engine is reached. kind is oa-ipc, http-inherited, http-path or
-// loopback; kit, when present, names the reviewed kit binding whose launch and
-// request checks apply. A package without kit gets the generic checks of the
-// contracts it serves. reason says why the engine is reached on an interim or
-// legacy binding, as one sentence a person reads in the engine's Technical
-// details. It is required for http-inherited, http-path and loopback, and
-// refused for oa-ipc.
+// How the engine is reached. kind is oa-ipc, oa-engine, http-inherited,
+// http-path or loopback; kit, when present, names the reviewed kit binding
+// whose launch and request checks apply. A package without kit gets the generic
+// checks of the contracts it serves. reason says why the engine is reached on
+// an interim or legacy binding, as one sentence a person reads in the engine's
+// Technical details. It is required for http-inherited, http-path and loopback,
+// and refused for oa-ipc and oa-engine.
 type EngineBinding struct {
 	Kind   EngineBindingKind
 	Kit    *Kit
@@ -871,8 +876,8 @@ type EngineResources struct {
 
 // One engine package's manifest, the package's oa-engine.json (provider kit
 // KIT-PK1). name, version and publisher identify the package. serves names the
-// capability contracts the engine serves by wire name, as registration declares
-// them. binding says how it is reached, builds pins its files per platform and
+// services the engine serves by wire name, as its registration lists them.
+// binding says how it is reached, builds pins its files per platform and
 // backend, arguments and parts shape its launch, resources what the launch
 // leases, and profile holds the kit binding's options.
 type EngineManifest struct {

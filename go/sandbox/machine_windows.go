@@ -263,10 +263,10 @@ func registerManifest(manifest string) error {
 		}
 		next := accountRecord{Format: 1, Manifests: []string{}}
 		for _, m := range append(r.Manifests, manifest) {
-			if !filepath.IsAbs(m) || slices.ContainsFunc(next.Manifests, func(x string) bool { return strings.EqualFold(x, m) }) {
+			if !filepath.IsAbs(m) || slices.ContainsFunc(next.Manifests, func(x string) bool { return identity.SamePathName(x, m) }) {
 				continue
 			}
-			if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) && !strings.EqualFold(m, manifest) {
+			if _, err := os.Lstat(m); errors.Is(err, os.ErrNotExist) && !identity.SamePathName(m, manifest) {
 				continue
 			}
 			next.Manifests = append(next.Manifests, m)
@@ -587,7 +587,7 @@ func sweepManifest(manifest string, roots []string) (*Removal, []string, error) 
 			continue
 		}
 		clean := filepath.Clean(t.path)
-		if t.tree && (filepath.Dir(clean) == clean || slices.ContainsFunc(roots, func(r string) bool { return strings.EqualFold(filepath.Clean(r), clean) })) {
+		if t.tree && (filepath.Dir(clean) == clean || slices.ContainsFunc(roots, func(r string) bool { return identity.SamePathName(filepath.Clean(r), clean) })) {
 			// No sandbox is given a drive root or the profiles folder
 			// (KIT-B2): only the folder's own list is narrowed.
 			notes = append(notes, fmt.Sprintf("%s is a drive root or the profiles folder; only its own list is narrowed", clean))

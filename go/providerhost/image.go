@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	digestfmt "github.com/openabstractions/abstraction-storage/go/digest"
 	"io"
 	"net/http"
@@ -381,6 +382,8 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 		return nil, err
 	}
 	h.Service.EngineBindings = cfg.EngineBindings
+	h.models = newModelList(cfg.Host, slices.Clone(cfg.Host.HostProfiles()))
+	h.Service.Models = h.models.forCall
 	return h, nil
 }
 
@@ -416,6 +419,22 @@ func (c *DesignatedContent) OutputWriter(endpoint string, limit func(profile, me
 	principal := identity.User{Kind: "posix", UID: os.Getuid()}
 	if runtime.GOOS == "windows" {
 		principal = identity.User{Kind: "windows", SID: current.Uid}
+	}
+	// The designated leaf admits only the runtime: the provider serves its
+	// own content component on endpoint to itself, for these uploads, until
+	// the component closes. An endpoint this process already serves keeps
+	// its listener. Any other holder is reported and the provider starts:
+	// the writer's server expectation refuses every process but this one.
+	self, err := listenSelfContent(endpoint, c.Component)
+	switch {
+	case errors.Is(err, listen.ErrTaken):
+		if c.Component.OnError != nil {
+			c.Component.OnError(fmt.Errorf("providerhost: output uploads go to the existing listener on %s: %w", endpoint, err))
+		}
+	case err != nil:
+		return nil, err
+	default:
+		go self.serve(c.Component.Context())
 	}
 	writer := listen.FrameClient{Endpoint: endpoint, Server: &listen.ServerExpectation{Principal: principal, Program: c.Self, Process: &process}, Timeout: OutputCallBudget, MaxFrame: 1 << 20, Sessions: true}
 	return func(ctx context.Context, subject inference.Subject, profile, media string, max int64) (inference.ContentCommitter, inference.ContentOutcome) {

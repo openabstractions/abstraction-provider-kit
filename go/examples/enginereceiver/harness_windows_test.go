@@ -173,9 +173,9 @@ func probe(t *testing.T) string {
 	return exe
 }
 
-// templateEngine is the built adopters/engine-template: OA_ENGINE_TEMPLATE
-// names a built engine-template.exe, or the test runs the template's
-// build.bat with OA_ENDPOINT_VCVARS.
+// templateEngine is the built testdata/engine: OA_ENGINE_TEMPLATE names a
+// built engine-template.exe, or the test runs the template's build.bat with
+// OA_ENDPOINT_VCVARS.
 func templateEngine(t *testing.T) string {
 	if p := os.Getenv("OA_ENGINE_TEMPLATE"); p != "" {
 		return p
@@ -192,13 +192,21 @@ func templateEngine(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runBat(t, buildDir(t), "template.bat", fmt.Sprintf("@echo off\r\ncall \"%s\" \"%s\" \"%s\" || exit /b 1\r\n", script, v, dir))
+	flat, err := filepath.Abs(filepath.Dir(privateInput(t, "..", "..", "..", "..", "abstraction-identity")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runBat(t, buildDir(t), "template.bat", fmt.Sprintf("@echo off\r\ncall \"%s\" \"%s\" \"%s\" \"%s\" || exit /b 1\r\n", script, v, dir, flat))
 	return exe
 }
 
+// templateFolder is the module's own engine fixture; a missing one fails.
 func templateFolder(t *testing.T) string {
-	dir, err := filepath.Abs(privateInput(t, "..", "..", "..", "..", "..", "adopters", "engine-template"))
+	dir, err := filepath.Abs(filepath.Join("testdata", "engine"))
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "build.bat")); err != nil {
 		t.Fatal(err)
 	}
 	return dir

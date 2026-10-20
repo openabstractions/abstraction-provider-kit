@@ -167,8 +167,8 @@ func LoadWord(err error) string {
 }
 
 // GPU is a GPU fault refusal as a provider's refusal, so a caller reads
-// gpu:standby, gpu:resetting or gpu:quarantined rather than unavailable
-// (resource RES-G3..RES-G5). Any other error is returned as it is.
+// gpu:resetting or gpu:quarantined rather than unavailable (resource
+// RES-G3, RES-G4). Any other error is returned as it is.
 func GPU(err error) error {
 	var refusal *gpufault.Refusal
 	if errors.As(err, &refusal) {

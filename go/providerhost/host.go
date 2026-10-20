@@ -41,6 +41,8 @@ type Host struct {
 	// Audit is the persistent provider journal, or nil without AuditPath.
 	Audit *inference.Journal
 	once  sync.Once
+	// models serves models@1 for an image or engine provider.
+	models *modelList
 }
 
 // New creates a local leaf. A callback engine is bound to the exact router

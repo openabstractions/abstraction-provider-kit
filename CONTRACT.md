@@ -182,7 +182,7 @@ this container's entries change, and the list is written and read back
 before the lock is let go. An entry of another app container that was
 written or taken away since the capture stays as it was left. Windows
 rewrites a list in the protected explicit form, every entry kept, when an
-inheritable entry of its legacy parent changes, one whose list lacks the
+inheritable entry of its deprecated parent changes, one whose list lacks the
 auto-inherited flag; such a list gets its captured form back. Any other
 change since the capture refuses a grant; a revoke keeps it and names the
 path in `Removal.Changed`. The waits for the locks of one grant, one live
@@ -278,7 +278,7 @@ locks until one deadline 10 seconds after it starts, or one second after a
 wait starts when that is later, and an edit whose wait ends writes nothing
 and returns `ErrBusy`. A holder that exits passes the lock on. The locks serialize the
 account's own processes: a folder another account also controls is edited
-by that account under its own locks, and an OA copy older than the locks
+by that account under its own locks, and an OA copy earlier than the locks
 takes none. A medium-integrity process of the account, which may rewrite
 the list itself, can hold a lock until each wait ends.
 `Prepare` checks the entry, and `Remove` takes it back the same way, after a
@@ -706,9 +706,9 @@ box's start (`openabstractions run`, `box open`) calls
 waits until the record names the box, reading the lock and the record again on
 each change the root's folder notification reports and when the runtime stops.
 It returns at once when no runtime holds the lock and the `RuntimeWatch` reads
-no runtime holding the instance claim of the root's state, since a runtime
+no runtime holding the instance lease of the root's state, since a runtime
 admits every box under the root when it starts. While a runtime holds that
-claim, a lock it has not taken yet is its start or its first sight of a new
+lease, a lock it has not taken yet is its start or its first sight of a new
 root, and the start waits for it; once that runtime stops, crash included, the
 start reads again. A box recorded as failed returns `ErrAdmissionFailed`. The
 start waits at most a budget derived from its caller's context, 30 s, and then
@@ -778,7 +778,7 @@ keeps. Neither carries engine text.
 A load the lease refused reads the resource kit's lease word
 (`holder.Failure.Word`); a refusal the load made itself reads its own word;
 any other failure reads `unavailable`. A GPU fault refusal keeps the Guard's
-word (`gpu:standby`, `gpu:resetting`, `gpu:quarantined`). A video or image
+word (`gpu:resetting`, `gpu:quarantined`). A video or image
 whose engine could not load and named no word fails `engine:unavailable`.
 
 ## [KIT-M1] Model files proved where they lie
@@ -880,14 +880,14 @@ through, its builds, and the parts of the model set it takes.
 
 `oa-engine.json` holds one `EngineManifest`, read with its generated reader.
 A reader refuses a file above `max_manifest_bytes`, an unknown field, an
-unknown binding kind, kit, backend, loan kind or processor, and a value
+unknown binding kind, kit, implementation, loan kind or processor, and a value
 outside its declared bound. `binding.kind` is `oa-ipc`, `http-inherited`,
 `http-path` or `loopback`, and `binding.kit` names the reviewed kit binding
 whose launch and request checks apply. `http-path`: the engine binds an
 AF_UNIX path in INF-EL2's launch folder and serves HTTP there; the launcher
 binds each connection to the engine's tree with `BindUnixServer`. It is
 interim, for a reviewed `llamacpp` build alone. `binding.reason` says why the
-engine is reached on an interim or legacy binding, as one sentence a person
+engine is reached on an interim or deprecated binding, as one sentence a person
 reads in the engine's Technical details. It is required for
 `http-inherited`, `http-path` and `loopback`, and refused for `oa-ipc`; the
 reader refuses a mismatch with `bad_value`. Each build pins its program, every file of the engine
@@ -955,6 +955,97 @@ binds each connection as `EndpointClient` does. OA's sd-server
 `TestReceiverNamesItsLauncherByTheInheritedHandle` and
 abstraction-provider-modelhost `TestModelhostRelaysAnOAIPCEnginePackage` and
 `TestVideoServesOnTheInheritedEndpoint`.
+
+## The engine interface
+
+One interface reaches every engine (architect ruling 2026-12-12, engine
+interface): the shared base `abstraction.provider/engine@1`
+([engine_base.thrift](engine_base.thrift)) and one typed interface per engine
+type (inference CONTRACT.md "Engine types"). An engine author implements the
+handlers with OA's engine SDK and calls its `serve` (KIT-EI5).
+
+## [KIT-EI1] Handlers
+
+`Base` is the handler set every engine serves beside its type's: `load` and
+`unload` at runtime with the process warm, `load_adapter` and
+`unload_adapter`, and `memory`, which the resource ledger reads (KIT-P5). A
+handler takes typed records, the language's streams and views of mapped
+memory (idl/LANGUAGE.md DEF-E11), and returns its record. Cancellation
+reaches a running handler as the language's own (a Go `context.Context`, a
+C++ `abstraction::engine::Cancellation`); the SDK then ends the call with
+`Done` `cancelled`. A refused, failed or unserved call ends with `Done` and
+its reason. `Done` is the one end record; a type's reply record says how a
+call that ran to its end finished. `Fault` reports a failure beneath every
+request. Logs stay on stderr (KIT-P2).
+
+## [KIT-EI2] One definition of a loan
+
+A lent model stays storage's `Loan` (loan.thrift, STO-N4). `load` and
+`load_adapter` take it as `view = "loan"`: the channel carries a reference to
+the lent document, the SDK reads it with loan.thrift's receivers, and the
+handler gets a `Model` whose parts, by role and in the order the engine loads
+them (KIT-MB4), are read-only views of the regions OA holds. The engine maps
+or imports each part in place (KIT-MB7, KIT-MB8). Every lent region is
+aligned to `region_alignment`. The SDK maps every view read-only, and a write
+through one faults. A view stays valid until `unload` or `unload_adapter`
+returns. A `load` or `load_adapter` that ends without its reply, cancelled,
+refused or failed, releases its views before the SDK sends `Done`, and OA
+ends that loan's lease.
+
+## [KIT-EI3] Bytes in mapped memory and streams
+
+No value over `inline_limit` rides a frame. The channel follows IPC-F1, its
+frame body limit identity's `ipc_default_max_frame`, and its records are in
+Apache Thrift's compact protocol (idl/LANGUAGE.md DEF-E10). The generator
+refuses a handler whose record parameters together, reply record, events record or
+record-stream record may encode past one frame less `frame_reserve`. A
+conversation, a long prompt and any other input that may outgrow a frame
+travel on a stream: a byte stream, or a record stream that carries one record
+per chunk. Until engine-media@1 lends sections, a mapped view's bytes ride
+the call frame, and the launcher refuses a call frame past the limit. Engine
+code depends on none of this.
+
+## [KIT-EI4] Records
+
+The generated readers refuse a malformed varint, a length past the frame, a
+known field of the wrong type, a repeated field, a missing required field, a
+value outside its declared bound, an unknown member of an enum declared
+`unknown = "refuse"`, nesting deeper than 64 and trailing bytes. They skip an
+unknown field of any type, so a newer peer's additions reach an earlier one
+unread. The Go reader's binary fields alias the frame. Held by
+`idl/gen/compact_test.go`: `TestCompactKnownAnswer` (bytes worked from the
+compact protocol specification, in Go and C++), `TestCompactHandlerShapes`
+and `TestCompactRefusesOutsideTheProfile`.
+
+## [KIT-EI5] The channel and serve
+
+A package whose binding is `oa-engine` serves its handlers through the
+engine SDK. Its launcher makes the channel with `enginechannel.NewHandoff`
+before the start (ruling 8). On Windows that is one instance of OA IPC's
+named-pipe transport under a random name, with this account's door and an
+instance limit of one; the launcher opens the client end itself at
+identification-only impersonation level (identity `listen.HandedPipe`) and
+the engine inherits it through the start's handle list. Elsewhere it is two
+pipes, which the engine inherits as descriptors 3 and 4. `ABSTRACTION_ENGINE`
+names the engine's end: `oa-engine:<H>` or `oa-engine:3,4`. The engine's end
+has one other end, the launcher's, so no peer check applies.
+
+Each frame body is one `Frame`, at most identity's `ipc_default_max_frame`
+bytes. The SDK's `serve` describes the handler sets the engine constructed
+in a `ready` frame, one `ServiceState` in facade endpoint@1's words for
+each (FAC-B1). It runs each `call`
+on its own thread through the service's generated dispatch, and turns
+streams, events and cancellation into `chunk`, `end`, `event` and `cancel`
+frames. A `reply` carries the reply record, and `Done` says how a call
+without a reply of its own ended or why any call did not finish. `report`
+sends a `Fault` beneath every request. A lent model's views stay mapped from
+its `load` until its `unload` returns (KIT-EI2). The launcher's
+`enginechannel.Channel` runs calls concurrently, cancels a call when its
+context ends, and shows an engine's `Done.detail` with its control
+characters removed. The generated `<Service>Client` calls a running engine's
+handlers over it. When the launcher closes its end, `serve` cancels every
+running call, waits for its handler and returns. Held by `enginechannel`'s
+`TestLaunchServesBase`, on the platform the test runs on.
 
 ## Reviewed engine bindings
 
@@ -1635,7 +1726,7 @@ and the refusals `wrong_type`, `document`, `writable`, `kind_absent`,
 **[KIT-MB8] Device parts in the engine.** OA's llama.cpp
 (`adopters/llamacpp`) imports each `vk_nt` device part of `weights`
 (storage STO-N7) as a buffer of its Vulkan device's default buffer type,
-through `ggml_backend_vk_buffer_import_win32`, which the backend registry
+through `ggml_backend_vk_buffer_import_win32`, which the implementation registry
 answers. It points every tensor that lies wholly inside a part, at an
 offset the buffer type's alignment admits and with its allocation size
 inside the part, at its offset there, and does not upload it. It copies
@@ -1736,7 +1827,7 @@ for OA's shipped engine providers from current local inventory. `residencyd`
 checks the configured `--borrower-program` and its running image, then asks
 Rights as the designated enforcer for the authenticated borrower. Before it
 duplicates handles it rechecks the current manifest and obtains a fresh
-decision. An absent Rights listener gives `unavailable` and `residencyd`
+outcome. An absent Rights listener gives `unavailable` and `residencyd`
 logs the absence. An `unavailable` reply from a live service can start one
 connection-ready retry within the caller's deadline.
 The default programs are `modelhostd` and `pytorchd` beside `residencyd`.
@@ -1873,7 +1964,7 @@ the image's name read again to be the held handle's final path; the held
 file's name cannot change while it is held. It then opens the process's
 image name (`ProcessImageFileName`, the name the process was started by)
 and requires its volume serial number and file id to equal the held
-file's. A file it cannot open or match reads `not_permitted`. A verdict is
+file's. A file it cannot open or match reads `not_permitted`. An outcome is
 remembered by the held file's identity `FileStamp` (volume serial number,
 file id, size, last-write and change times), the latest 64 of them. When
 the lender's own image carries no signature (a developer build), it admits
@@ -1883,7 +1974,7 @@ signature cannot be read, or is refused, admits no borrower. Installer
 builds are signed, and the path rule never runs in an installed product.
 Per-user and per-machine installs take the same check. Stated limit: a
 program of the same account can also replace `residencyd` and rewrite the
-rights decision file (RIGHTS-R28); the check closes a replaced borrower
+rights outcome file (RIGHTS-R28); the check closes a replaced borrower
 beside a signed lender (architect ruling 2026-11-24, R2). Asserted by
 `TestSignatureAdmitsOnlyResidencydsPublisherAsTheBorrowerProgram`,
 `TestTheLendersOwnSignatureChoosesTheRule`,
@@ -2428,19 +2519,19 @@ bounds. The readings come from resource's platform binding (RES-P1)
 through `SystemConditions`, and a test injects its own `Conditions`. Core
 load is the share of core time other programs kept busy since a reading at
 least `load_window_ms` and at most `load_reading_max_age_ms` old; with no
-such reading the decision measures one window, bounded by the fill's
+such reading the fill measures one window, bounded by the fill's
 context. The power source is read first; on battery with
 `device_on_battery` no load is measured. The CPU decodes, and nothing is
 read, for a file with no unit a device takes, with no device (the
 `DeviceChoice` names why) and with a device that refuses work after a
 failure or distrust (INF-MP10). A device another fill holds hands this fill
 to the CPU. A reading that fails counts as mains power and idle cores and is
-logged; outside Windows both readings fail. Every decision is logged with
+logged; outside Windows both readings fail. Every choice is logged with
 its reason and reported in `FillReport.Decision`. A device the policy chose
 that fails hands its batch and every later one to the CPU, as INF-MP10
 says, logged through the choice's log. Without a `Choice`, `FillOptions.Device`
 keeps INF-MP10's behaviour. The GPU decoder the ruling names as a third
-backend is not built.
+implementation is not built.
 
 - Forwarding citation [INF-MP15] Pack on ingest. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).
 - Forwarding citation [INF-MP16] Catalogue representations. See the [canonical requirement](https://github.com/openabstractions/abstraction-storage/blob/main/CONTRACT.md#model-pack-storage).

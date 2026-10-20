@@ -26,6 +26,9 @@ func Start(spec Spec) (*Process, error) {
 	if len(spec.Env) == 0 {
 		return nil, ErrEnvironment
 	}
+	if len(spec.Files) != 0 {
+		return nil, errors.New("engineproc: Windows passes handles through Inherit, not descriptors")
+	}
 	if spec.DenyNetwork && spec.Container == "" {
 		return nil, fmt.Errorf("%w: on Windows the engine's AppContainer is its network deny; the start names none", ErrNetworkDeny)
 	}

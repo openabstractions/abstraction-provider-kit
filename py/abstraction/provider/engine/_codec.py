@@ -118,6 +118,7 @@ class EngineBindingKind(_StrEnum):
     HTTP_INHERITED = "http-inherited"
     LOOPBACK = "loopback"
     HTTP_PATH = "http-path"
+    OA_ENGINE = "oa-engine"
 
 
 class Kit(_StrEnum):
@@ -161,13 +162,13 @@ MAX_MANIFEST_BYTES = 1048576
 
 @dataclasses.dataclass(kw_only=True)
 class EngineBinding:
-    """How the engine is reached. kind is oa-ipc, http-inherited, http-path or
-    loopback; kit, when present, names the reviewed kit binding whose launch and
-    request checks apply. A package without kit gets the generic checks of the
-    contracts it serves. reason says why the engine is reached on an interim or
-    legacy binding, as one sentence a person reads in the engine's Technical
-    details. It is required for http-inherited, http-path and loopback, and
-    refused for oa-ipc."""
+    """How the engine is reached. kind is oa-ipc, oa-engine, http-inherited,
+    http-path or loopback; kit, when present, names the reviewed kit binding
+    whose launch and request checks apply. A package without kit gets the
+    generic checks of the contracts it serves. reason says why the engine is
+    reached on an interim or legacy binding, as one sentence a person reads in
+    the engine's Technical details. It is required for http-inherited, http-path
+    and loopback, and refused for oa-ipc and oa-engine."""
 
     kind: EngineBindingKind | None = None
     kit: Kit | None = None
@@ -271,10 +272,10 @@ class EngineResources:
 class EngineManifest:
     """One engine package's manifest, the package's oa-engine.json (provider kit
     KIT-PK1). name, version and publisher identify the package. serves names the
-    capability contracts the engine serves by wire name, as registration
-    declares them. binding says how it is reached, builds pins its files per
-    platform and backend, arguments and parts shape its launch, resources what
-    the launch leases, and profile holds the kit binding's options."""
+    services the engine serves by wire name, as its registration lists them.
+    binding says how it is reached, builds pins its files per platform and
+    backend, arguments and parts shape its launch, resources what the launch
+    leases, and profile holds the kit binding's options."""
 
     name: str = ""
     version: str = ""

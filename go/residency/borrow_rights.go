@@ -59,6 +59,9 @@ func RequireBorrowRights(engine Authorizer, rightsClient *rightsclient.Client) A
 			borrowerImageOf(ctx).log("residency: Rights listener absent")
 		}
 		if err != nil || ctx.Err() != nil {
+			if err != nil {
+				borrowerImageOf(ctx).log("residency: the Rights decision failed: %v", err)
+			}
 			return &borrowRightsError{rights.DecisionOutcomeUnavailable}
 		}
 		if decision.Outcome != rights.DecisionOutcomePermitted {

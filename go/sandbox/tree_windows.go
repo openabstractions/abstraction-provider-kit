@@ -527,6 +527,5 @@ func entriesNaming(dacl, sid string) (string, error) {
 // lexicallyBelow reports whether path lies strictly below folder by their
 // clean spelling, ignoring case as Windows names do.
 func lexicallyBelow(path, folder string) bool {
-	p, f := strings.ToLower(filepath.Clean(path)), strings.ToLower(filepath.Clean(folder))
-	return strings.HasPrefix(p, strings.TrimSuffix(f, string(filepath.Separator))+string(filepath.Separator))
+	return identity.PathNameWithin(filepath.Clean(path), filepath.Clean(folder))
 }

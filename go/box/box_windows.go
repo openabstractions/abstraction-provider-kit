@@ -739,7 +739,7 @@ func removeFolder(ctx context.Context, root, app, workspace, folder string, ops 
 		return fmt.Errorf("box: %s is the workspace of %s; remove the box itself to stop using it", folder, b.App)
 	}
 	removed, err := forget(b, func(g kept) bool {
-		return idErr == nil && g.ID == id || strings.EqualFold(filepath.Clean(g.Path), folder)
+		return idErr == nil && g.ID == id || identity.SamePathName(filepath.Clean(g.Path), folder)
 	})
 	if err != nil {
 		return err
@@ -823,7 +823,7 @@ func Remove(root, app, workspace string) error {
 		return err
 	}
 	for _, e := range entries {
-		if strings.EqualFold(e.Name(), filepath.Base(sessionLock(b))) {
+		if identity.SamePathName(e.Name(), filepath.Base(sessionLock(b))) {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(b.Dir, e.Name())); err != nil {
@@ -860,7 +860,7 @@ func locateRecorded(root, app, workspace string) (Box, error) {
 	want := filepath.Clean(workspace)
 	for subject, ws := range workspaces {
 		a, id, _ := strings.Cut(strings.TrimPrefix(subject, identity.BoxSubjectPrefix), "/")
-		if a != app || !strings.EqualFold(ws, want) {
+		if a != app || !identity.SamePathName(ws, want) {
 			continue
 		}
 		profile, ok := identity.BoxProfile(app, id)

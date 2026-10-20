@@ -283,7 +283,7 @@ func checkRequested(folder string) error {
 	if err != nil {
 		return fmt.Errorf("%w: your application data folders cannot be read: %v", ErrWorkspace, err)
 	}
-	if rel, err := filepath.Rel(home, folder); err == nil && rel != "." && strings.HasPrefix(rel, ".") && !strings.HasPrefix(rel, "..") {
+	if child, ok := homeChild(folder, home); ok && strings.HasPrefix(child, ".") {
 		return fmt.Errorf("%w: %s is a settings folder of your home; give it to the box yourself if it should have it", ErrWorkspace, folder)
 	}
 	belowTemp := false
@@ -353,7 +353,7 @@ func profileDataFolders(home string) (data, temps []string, err error) {
 	}
 	for _, f := range append(roaming, local...) {
 		data = append(data, f)
-		if strings.EqualFold(filepath.Base(filepath.Dir(f)), "AppData") {
+		if identity.SamePathName(filepath.Base(filepath.Dir(f)), "AppData") {
 			data = append(data, filepath.Dir(f))
 		}
 	}
@@ -480,20 +480,26 @@ func searchPath() ([]string, error) {
 }
 
 // lexicallyWithin reports whether a is b or lies in it, by their spelling,
-// ignoring case as Windows names do.
+// comparing names as identity compares path names.
 func lexicallyWithin(a, b string) bool {
-	a, b = strings.ToLower(filepath.Clean(a)), strings.ToLower(filepath.Clean(b))
-	return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, string(filepath.Separator))+string(filepath.Separator))
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	return identity.SamePathName(a, b) || identity.PathNameWithin(a, b)
+}
+
+// homeChild returns the first name below home on the way to folder, when
+// folder lies below home.
+func homeChild(folder, home string) (string, bool) {
+	if !identity.PathNameWithin(folder, home) {
+		return "", false
+	}
+	separator := func(r rune) bool { return r == '/' || r == '\\' }
+	return strings.FieldsFunc(folder, separator)[len(strings.FieldsFunc(home, separator))], true
 }
 
 // lexicallyOverlaps reports whether a and b are one path or one lies in the
-// other, by their spelling, ignoring case as Windows names do.
+// other, by their spelling, comparing names as identity does.
 func lexicallyOverlaps(a, b string) bool {
-	a, b = strings.ToLower(a), strings.ToLower(b)
-	under := func(x, y string) bool {
-		return x == y || strings.HasPrefix(x, strings.TrimSuffix(y, string(filepath.Separator))+string(filepath.Separator))
-	}
-	return under(a, b) || under(b, a)
+	return lexicallyWithin(a, b) || lexicallyWithin(b, a)
 }
 
 // A kept grant is one folder the person gave a box, kept until removed
@@ -834,12 +840,12 @@ func WorkspaceNames(workspaces map[string]string) map[string]string {
 	}
 	count := map[string]int{}
 	for subject, ws := range workspaces {
-		count[app(subject)+"\x00"+strings.ToLower(filepath.Base(ws))]++
+		count[app(subject)+"\x00"+identity.PathNameKey(filepath.Base(ws))]++
 	}
 	names := make(map[string]string, len(workspaces))
 	for subject, ws := range workspaces {
 		name := filepath.Base(ws)
-		if count[app(subject)+"\x00"+strings.ToLower(name)] > 1 {
+		if count[app(subject)+"\x00"+identity.PathNameKey(name)] > 1 {
 			if parent := filepath.Base(filepath.Dir(ws)); parent != "" && parent != filepath.Dir(ws) {
 				name = parent + string(filepath.Separator) + name
 			}

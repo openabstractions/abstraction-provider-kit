@@ -218,8 +218,11 @@ type resident struct {
 
 // lent is one ledger row.
 type lent struct {
-	seq      uint64
-	program  string
+	seq     uint64
+	program string
+	// launch names the process the loan was made for, in the caller's
+	// words: loan@1's launch, lend@2's program.
+	launch   string
 	loan     loan.Loan
 	sections []*modelfiles.Loan
 	devices  []*deviceForm
@@ -229,6 +232,8 @@ type lent struct {
 	// (KIT-MR14). grouped are the holding leases it joined.
 	resourceLease string
 	grouped       []string
+	// meta is set for a loan made through lend@2.
+	meta *lendMeta
 }
 
 // pendingLoan is one borrow between its limit check and its ledger row.
@@ -780,7 +785,7 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	values = append(values, end)
 	lease.Lent()
 	result.Lease = int64(end)
-	row := &lent{program: c.Program, loan: result, sections: sections, devices: forms, lease: lease, resourceLease: resourceLease}
+	row := &lent{program: c.Program, launch: launch, loan: result, sections: sections, devices: forms, lease: lease, resourceLease: resourceLease}
 	l.mu.Lock()
 	if h.gone || h.damaged || h.checked != h.resets {
 		// A reset or a damaged chunk came while the handles were placed:

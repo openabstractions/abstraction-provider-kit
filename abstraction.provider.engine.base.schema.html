@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenAbstractions — schema</title>
+<link rel="stylesheet" href="style.css">
+
+<main>
+<nav class="site" aria-label="Primary navigation"><a class="name" href="index.html">OpenAbstractions</a>
+<a href="adopt.html">Adopt</a><a href="cases.html">Cases</a><a href="whats-new.html">What's new</a><span class="nav-devs-label">for developers</span><a href="reference.html">Reference</a><a href="coverage.html">Coverage</a><a href="catalogue.html">Catalogue</a><a href="https://github.com/openabstractions">GitHub</a></nav>
+
+
+<h1>Schema</h1>
+<p class="lead">Use this reference to inspect fields, methods, accepted values and failure outcomes. For setup and working examples, start with the <a href="reference.html">API guide</a>.</p>
+<p>Definition: <code>abstraction.provider.engine.base</code></p>
+<nav aria-label="Schema sections" class="meta"><a href="#service-Base">Base</a> · <a href="#types">Types</a> · <a href="#structs">Fields</a> · <a href="#enums">Enumerations</a> · <a href="#constants">Constants</a> · <a href="#encoding">Encoding</a></nav>
+<h2 id="service-Base">Service <code>Base</code> <span class="tag">[DEF-S1]</span></h2>
+<p>The handlers every engine serves beside its type&#39;s: load and unload at runtime, adapters, and memory. Cancel reaches a running handler as the language&#39;s own cancellation.</p>
+<p>Wire identity: <code>abstraction.provider/engine@1</code></p>
+<p>Frames carry version, service, method and typed arguments. Transport owns framing, associated exchanges, deadlines and connections. Unknown version/service/method and malformed arguments are rejected before invoking a handler. One-way WriteFrame success means local submission, not remote acceptance or persistence.</p>
+<p>Request-response methods use ExchangeFrame. Replies carry version, service, method, ok and payload; success payload contains typed value (or an empty object for void). Error payload contains nonempty code and message, which may be empty. ServiceError preserves unknown codes. Unexpected handler failures become internal without private details; invalid results become invalid_result. Clients validate reply identity and result before exposing it. A malformed frame or transport failure remains a local error; the transport must associate each response with its exchange. C++ dispatchers are pure protocol bindings, not listening servers.</p>
+<p>Load a model at runtime, with the process warm. model&#39;s parts are read-only views of the regions OA holds, in the order the engine loads them (KIT-MB4); the engine maps or imports each in place.</p>
+<h3><code>load</code></h3><p><code>request-response</code> <code>Loaded</code></p><ul>
+<li>Argument 1: <code>Load</code> <code>request</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>lend2.Loan</code> <code>model</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Free a loaded model and end its loan; the process stays warm for the next load.</p>
+<h3><code>unload</code></h3><p><code>request-response</code> <code>void</code></p><ul>
+<li>Argument 1: <code>string</code> <code>model</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Load an adapter without reloading the model&#39;s weights; adapter&#39;s parts are read-only views.</p>
+<h3><code>load_adapter</code></h3><p><code>request-response</code> <code>AdapterLoaded</code></p><ul>
+<li>Argument 1: <code>LoadAdapter</code> <code>request</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>lend2.Loan</code> <code>adapter</code> (required, including zero/false/empty)</li>
+</ul>
+<p>Free an adapter and end its loan.</p>
+<h3><code>unload_adapter</code></h3><p><code>request-response</code> <code>void</code></p><ul>
+<li>Argument 1: <code>string</code> <code>model</code> (required, including zero/false/empty)</li>
+<li>Argument 2: <code>string</code> <code>adapter</code> (required, including zero/false/empty)</li>
+</ul>
+<p>The engine&#39;s memory on every device.</p>
+<h3><code>memory</code></h3><p><code>request-response</code> <code>MemoryUse</code></p><ul>
+</ul>
+<h2 id="encoding">Encoding <span class="tag">[DEF-E1]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>setting</th><th>value</th><th>rule</th></tr></thead>
+<tbody>
+<tr><td><code>encoding</code></td><td><code>thrift_compact</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+<tr><td><code>frame</code></td><td><code>IPC-F1</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+<tr><td><code>depth_limit</code></td><td><code>64</code></td><td><span class="tag">[DEF-E10]</span></td></tr>
+</tbody></table></div>
+<h2 id="types">Types</h2>
+<div class="wrap"><table>
+<thead><tr><th>kind</th><th>types</th></tr></thead>
+<tbody>
+<tr><td>built in</td><td><code>DoneReason</code> <code>FaultKind</code> <code>FrameKind</code> <code>ServiceReadiness</code> <code>binary</code> <code>bool</code> <code>i32</code> <code>i64</code> <code>string</code></td></tr>
+<tr><td>declared below</td><td><code>Done</code> <code>Fault</code></td></tr>
+<tr><td>repeated record <span class="tag">[DEF-A9]</span></td><td><code>list&lt;Arg&gt;</code> <code>list&lt;DeviceMemory&gt;</code> <code>list&lt;ServiceState&gt;</code> <code>list&lt;Setting&gt;</code></td></tr>
+</tbody></table></div>
+<h3 id="named-types">Named types <span class="tag">[DEF-T2]</span></h3>
+<p class="meta">One spelling is written <span class="tag">[DEF-G2]</span> and a wider set is read <span class="tag">[DEF-G1]</span>; the width between them is the interoperability guarantee.</p>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>is</th><th>written</th><th>read</th><th>constraints</th></tr></thead>
+<tbody>
+<tr><td><code>ServiceName</code></td><td><code>string</code></td><td>—</td><td>—</td><td><code>length 1..128 UTF-8 bytes</code></td></tr>
+</tbody></table></div>
+<h2 id="structs">Structs <span class="tag">[DEF-T1]</span></h2>
+<p class="meta">A field is required, or says when it is omitted <span class="tag">[DEF-A4]</span>. Each struct says on its own what it does with a field name it has never heard of <span class="tag">[DEF-A7]</span>. A wire name never moves; where a language must spell it differently the field says so <span class="tag">[DEF-A2]</span>.</p>
+<h3 id="struct-DeviceMemory"><code>DeviceMemory</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>device</code></td><td><code>i32</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>used</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>free</code></td><td><code>i64</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>cache</code></td><td><code>i64</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Setting"><code>Setting</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>key</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>integer</code></td><td><code>i64</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>3</td><td><code>text</code></td><td><code>string</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>4</td><td><code>flag</code></td><td><code>bool</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Load"><code>Load</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>model</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>settings</code></td><td><code>list&lt;Setting&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Loaded"><code>Loaded</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>resident</code></td><td><code>list&lt;DeviceMemory&gt;</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>load_ms</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-LoadAdapter"><code>LoadAdapter</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>model</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>adapter</code></td><td><code>string</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-AdapterLoaded"><code>AdapterLoaded</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>load_ms</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-MemoryUse"><code>MemoryUse</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>devices</code></td><td><code>list&lt;DeviceMemory&gt;</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Done"><code>Done</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>reason</code></td><td><code>DoneReason</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>detail</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Fault"><code>Fault</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>kind</code></td><td><code>FaultKind</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>device</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>3</td><td><code>detail</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Arg"><code>Arg</code></h3>
+<p class="meta">unknown fields <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>param</code></td><td><code>i32</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>value</code></td><td><code>binary</code></td><td>required</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-ServiceState"><code>ServiceState</code></h3>
+<p class="meta">unknown fields <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>contract</code></td><td><code>ServiceName</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>readiness</code></td><td><code>ServiceReadiness</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>why</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h3 id="struct-Frame"><code>Frame</code></h3>
+<p class="meta">unknown fields <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>field</th><th>type</th><th>presence</th><th>named elsewhere</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>kind</code></td><td><code>FrameKind</code></td><td>required</td><td>—</td></tr>
+<tr><td>2</td><td><code>request</code></td><td><code>i64</code></td><td>required</td><td>—</td></tr>
+<tr><td>3</td><td><code>service</code></td><td><code>ServiceName</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>4</td><td><code>method</code></td><td><code>string</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>5</td><td><code>args</code></td><td><code>list&lt;Arg&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>6</td><td><code>param</code></td><td><code>i32</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>7</td><td><code>bytes</code></td><td><code>binary</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+<tr><td>8</td><td><code>done</code></td><td><code>Done</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>9</td><td><code>fault</code></td><td><code>Fault</code></td><td>optional · omitted when absent</td><td>—</td></tr>
+<tr><td>10</td><td><code>services</code></td><td><code>list&lt;ServiceState&gt;</code></td><td>optional · omitted when zero</td><td>—</td></tr>
+</tbody></table></div>
+<h2 id="enums">Enumerations <span class="tag">[DEF-T5]</span></h2>
+<p>Enum fields carry JSON strings containing exact member wire spellings, never numeric IDs. Unknown names are preserved with grant and refused as bad_enum with refuse on read and write. Optional absent fields preserve presence separately from an empty string.</p>
+<p class="meta">An enumeration is a closed vocabulary of wire names, and each one says on its own what a reader does with a member it has never heard of <span class="tag">[DEF-A5]</span>.</p>
+<h3 id="enum-DoneReason"><code>DoneReason</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>finished</code></td><td><code>finished</code></td></tr>
+<tr><td>2</td><td><code>cancelled</code></td><td><code>cancelled</code></td></tr>
+<tr><td>3</td><td><code>refused</code></td><td><code>refused</code></td></tr>
+<tr><td>4</td><td><code>failed</code></td><td><code>failed</code></td></tr>
+<tr><td>5</td><td><code>unsupported</code></td><td><code>unsupported</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-FaultKind"><code>FaultKind</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>device_lost</code></td><td><code>device_lost</code></td></tr>
+<tr><td>2</td><td><code>out_of_memory</code></td><td><code>out_of_memory</code></td></tr>
+<tr><td>3</td><td><code>internal</code></td><td><code>internal</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-FrameKind"><code>FrameKind</code></h3>
+<p class="meta">a member this reader does not know is <code>refuse</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>ready</code></td><td><code>ready</code></td></tr>
+<tr><td>2</td><td><code>call</code></td><td><code>call</code></td></tr>
+<tr><td>3</td><td><code>chunk</code></td><td><code>chunk</code></td></tr>
+<tr><td>4</td><td><code>end</code></td><td><code>end</code></td></tr>
+<tr><td>5</td><td><code>cancel</code></td><td><code>cancel</code></td></tr>
+<tr><td>6</td><td><code>event</code></td><td><code>event</code></td></tr>
+<tr><td>7</td><td><code>reply</code></td><td><code>reply</code></td></tr>
+<tr><td>8</td><td><code>fault</code></td><td><code>fault</code></td></tr>
+</tbody></table></div>
+<h3 id="enum-ServiceReadiness"><code>ServiceReadiness</code></h3>
+<p class="meta">a member this reader does not know is <code>grant</code></p>
+<div class="wrap"><table>
+<thead><tr><th>id</th><th>member</th><th>wire</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>ready</code></td><td><code>ready</code></td></tr>
+<tr><td>2</td><td><code>not_ready</code></td><td><code>not_ready</code></td></tr>
+<tr><td>3</td><td><code>unknown</code></td><td><code>unknown</code></td></tr>
+</tbody></table></div>
+<h2 id="constants">Constants <span class="tag">[DEF-A6]</span></h2>
+<div class="wrap"><table>
+<thead><tr><th>name</th><th>type</th><th>value</th></tr></thead>
+<tbody>
+<tr><td><code>engine_service</code></td><td><code>string</code></td><td><code>abstraction.provider/engine@1</code></td></tr>
+<tr><td><code>inline_limit</code></td><td><code>i32</code></td><td><code>65536</code></td></tr>
+<tr><td><code>frame_reserve</code></td><td><code>i32</code></td><td><code>4096</code></td></tr>
+<tr><td><code>region_alignment</code></td><td><code>i32</code></td><td><code>65536</code></td></tr>
+</tbody></table></div>
+
+<footer>
+<p><a href="index.html">Overview</a> · <a href="cases.html">Cases</a> · <a href="reference.html">Reference</a> · <a href="evidence.html">Evidence</a> · <a href="coverage.html">Coverage</a> · <a href="adopt.html">Adopt</a> ·
+<a href="https://github.com/openabstractions">github.com/openabstractions</a></p>
+<a href="threat-model.html">Security</a></footer>
+</main>
+</html>
