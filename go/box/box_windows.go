@@ -487,7 +487,7 @@ func (s *Session) Start(ctx context.Context, program string, args, env []string,
 		s.mu.Unlock()
 	}
 	return supervision.Start(ctx, supervision.Options{Executable: program, Args: args, Env: env, Dir: dir,
-		Stdin: stdin, Stdout: stdout, Stderr: stderr, Container: s.sid, AppCapability: s.capabilityApp, InheritConsole: console, ForceTimeout: 5 * time.Second,
+		Stdin: stdin, Stdout: stdout, Stderr: stderr, Container: s.sid, AppCapability: s.capabilityApp, PreferSystemImages: true, InheritConsole: console, ForceTimeout: 5 * time.Second,
 		BeforeRun: func(job uintptr) error { return s.admitJob(windows.Handle(job)) }})
 }
 
