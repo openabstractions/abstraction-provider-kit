@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/openabstractions/abstraction-identity/go/privatedir/privatetest"
@@ -20,6 +21,9 @@ import (
 // still stores the pictures it makes: its output writer uploads to the
 // provider's own endpoint, which serves its content to this process.
 func TestLeafOnlyProviderStoresItsPicture(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("native OutputWriter process proof runs on Windows and Linux")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
