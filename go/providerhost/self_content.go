@@ -81,7 +81,7 @@ func (s *selfContent) serve(ctx context.Context) {
 			for _, served := range s.component.Services(call, callCtx) {
 				services = append(services, served)
 			}
-			reply, err := wire.ServeEndpointWithChecks(call.Frame, "openabstractions", "", nil, services...)
+			reply, err := wire.ServeEndpointContext(listen.CallContext(call), call.Frame, "openabstractions", "", services...)
 			if err == nil {
 				call.Reply(reply)
 			}

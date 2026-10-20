@@ -436,7 +436,7 @@ func TestCharacterizeProcessWithoutSupervision(t *testing.T) {
 		proc identity.Process
 		want bool
 	}{
-		{identity.Process{PID: 42}, true},
+		{identity.Process{PID: 42}, false},
 		{identity.Process{PID: 43}, false},
 		{identity.Process{PID: 0}, false},
 		{identity.Process{PID: 42, Recycled: true}, false},

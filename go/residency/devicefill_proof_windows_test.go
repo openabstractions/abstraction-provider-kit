@@ -5,14 +5,15 @@ package residency
 import (
 	"context"
 	"errors"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
-	"github.com/openabstractions/abstraction-provider-kit/go/modelpack"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	"github.com/openabstractions/abstraction-storage/go/modelpack"
 )
 
 // A first device fill lends before its proof ends: its loan reads Proven
@@ -25,15 +26,15 @@ import (
 func TestAProofBehindTheLoadThatFailsStopsItsBorrowers(t *testing.T) {
 	m := newDeviceModel(t)
 	m.weights.Digest = digestOf([]byte("a digest the file does not hold"))
-	records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+	records, err := storagefiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	store := t.TempDir()
-	if _, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Dir: filepath.Join(store, "catalogue"), KeepPlain: true, Logf: t.Logf}); err != nil {
+	if _, err := modelpack.OpenCatalogue(modelpack.CatalogueOptions{Context: t.Context(), Dir: filepath.Join(store, "catalogue"), KeepPlain: true, Logf: t.Logf}); err != nil {
 		t.Fatal(err)
 	}
-	packages, err := modelpack.OpenLoader(store, modelpack.LoaderOptions{Name: "residency", Profile: "residency", Missing: errors.New("no kit"), Logf: t.Logf})
+	packages, err := modelpack.OpenLoader(store, modelpack.LoaderOptions{Context: t.Context(), Name: "residency", Profile: "residency", Missing: errors.New("no kit"), Logf: t.Logf})
 	if err != nil {
 		t.Fatal(err)
 	}

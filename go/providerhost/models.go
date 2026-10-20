@@ -21,22 +21,38 @@ type modelList struct {
 	host     *router.Host
 	profiles []string
 
+	// after is the clock a timed Observe ends on.
+	after func(time.Duration) (<-chan time.Time, func())
+
 	mu      sync.Mutex
 	changed chan struct{}
 }
 
 func newModelList(host *router.Host, profiles []string) *modelList {
-	return &modelList{host: host, profiles: profiles, changed: make(chan struct{})}
+	return &modelList{host: host, profiles: profiles, changed: make(chan struct{}), after: timerAfter}
 }
 
-// modelCall is the list as one call reads it, under that call's context.
+func timerAfter(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTimer(d)
+	return t.C, func() { t.Stop() }
+}
+
+// modelCall is the list as one call reads it, under that call's context. A
+// parked call's Observe has no wait end: it answers on a change or when ctx
+// ends.
 type modelCall struct {
 	*modelList
-	ctx context.Context
+	ctx    context.Context
+	parked bool
 }
 
 // forCall serves one models@1 call under ctx.
-func (l *modelList) forCall(ctx context.Context) models.Models { return modelCall{l, ctx} }
+func (l *modelList) forCall(ctx context.Context) models.Models { return modelCall{modelList: l, ctx: ctx} }
+
+// forParkedCall serves one parked models@1 Observe under ctx.
+func (l *modelList) forParkedCall(ctx context.Context) models.Models {
+	return modelCall{modelList: l, ctx: ctx, parked: true}
+}
 
 // signal wakes every parked Observe.
 func (l *modelList) signal() {
@@ -102,8 +118,12 @@ func (l modelCall) List(cursor string, limit int64) (models.ModelList, error) {
 }
 
 func (l modelCall) Observe(version string, waitMs int64) (models.ModelListObservation, error) {
-	deadline := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
-	defer deadline.Stop()
+	var end <-chan time.Time
+	if !l.parked {
+		var stop func()
+		end, stop = l.after(time.Duration(waitMs) * time.Millisecond)
+		defer stop()
+	}
 	for {
 		woken := l.wait()
 		_, current, err := l.current()
@@ -115,7 +135,7 @@ func (l modelCall) Observe(version string, waitMs int64) (models.ModelListObserv
 		}
 		select {
 		case <-woken:
-		case <-deadline.C:
+		case <-end:
 			return models.ModelListObservation{Outcome: models.ModelListObservationOutcomeUnchanged, Version: version}, nil
 		case <-l.ctx.Done():
 			return models.ModelListObservation{Outcome: models.ModelListObservationOutcomeUnchanged, Version: version}, nil

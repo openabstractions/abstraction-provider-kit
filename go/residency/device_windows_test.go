@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 	"io"
 	"os"
 	"path/filepath"
@@ -658,7 +659,7 @@ func TestAFileOpenForWritingGetsNoDeviceForm(t *testing.T) {
 // refuses them too.
 func TestADeviceFillIsRecordedAndALaterFillIsProvenByTheRecord(t *testing.T) {
 	m := newDeviceModel(t)
-	records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+	records, err := storagefiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -705,14 +706,26 @@ func TestADeviceFillIsRecordedAndALaterFillIsProvenByTheRecord(t *testing.T) {
 		t.Fatalf("re-check of the recorded fill: bad chunks %v, %v", bad, err)
 	}
 
+	// A record with one wrong span digest: the fill goes on, the whole
+	// object hashed from disk matches its digest, and the record is
+	// rewritten from that pass; nothing is marked.
+	good := slices.Clone(rec.Spans)
 	rec.Spans[1] = strings.Repeat("0", 64)
-	if err := records.Put(rec); err != nil {
+	if err := records.Put(t.Context(), rec); err != nil {
 		t.Fatal(err)
 	}
 	third := newDeviceRigWith(t, m, withRecords)
-	refused := third.l.Borrow(context.Background(), third.caller, m.model, "llama-server chat", deviceAccepts, vkNT, "engine-lease")
-	if refused.Outcome == loan.BorrowOutcomeLent {
-		t.Fatalf("a fill against a wrong record was lent: %+v", refused.Loan)
+	thirdProved := make(chan error, 1) // third fill
+	third.l.proved = func(_ string, err error) { thirdProved <- err }
+	lent := third.l.Borrow(context.Background(), third.caller, m.model, "llama-server chat", deviceAccepts, vkNT, "engine-lease")
+	if lent.Outcome != loan.BorrowOutcomeLent || lent.Loan.Proven {
+		t.Fatalf("a fill against a wrong record = %+v, want lent unproven", lent)
+	}
+	if err := <-thirdProved; err != nil {
+		t.Fatalf("the pass behind the load answered %v, want the record rewritten", err)
+	}
+	if now, _ := records.Lookup(m.weights.Digest); !slices.Equal(now.Spans, good) {
+		t.Fatal("the wrong record was not rewritten from the whole-object pass")
 	}
 }
 

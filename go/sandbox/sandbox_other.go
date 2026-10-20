@@ -32,8 +32,11 @@ func (*Setup) Commit() error               { return ErrUnsupported }
 func (*Setup) GrantAncestorAttributes(...string) (*Ancestors, error) {
 	return nil, ErrUnsupported
 }
-func AttributeRoots() ([]string, error)                            { return nil, ErrUnsupported }
-func GrantRootAttributes([]string) ([]RootEntry, []string, error)  { return nil, nil, ErrUnsupported }
+func AttributeRoots() ([]string, error)                           { return nil, ErrUnsupported }
+func GrantRootAttributes([]string) ([]RootEntry, []string, error) { return nil, nil, ErrUnsupported }
+func GrantRootAttributesKeeping([]string, []string) ([]RootEntry, []string, error) {
+	return nil, nil, ErrUnsupported
+}
 func RevokeRootAttributes([]string) ([]RootEntry, []string, error) { return nil, nil, ErrUnsupported }
 func RootAttributesPresent([]string) ([]RootEntry, error)          { return nil, ErrUnsupported }
 func SweepAccounts() ([]Removal, []string, error)                  { return nil, nil, ErrUnsupported }

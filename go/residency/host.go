@@ -170,7 +170,7 @@ func (h *Host) Serve(ctx context.Context) error {
 				dispatcher := loan.BorrowingDispatcher{Handler: r}
 				lendDispatcher := lend2.LendingDispatcher{Handler: lendReceiver{r}}
 				var reply []byte
-				reply, err = loan.ServeEndpoint(call.Frame, describedProgram, "", &dispatcher, &lendDispatcher)
+				reply, err = loan.ServeEndpointContext(listen.CallContext(call), call.Frame, describedProgram, "", &dispatcher, &lendDispatcher)
 				if err == nil {
 					if err = ctx.Err(); err == nil {
 						err = call.Reply(reply)
@@ -268,6 +268,22 @@ func (r *receiver) Loans(continuation string, limit int64) (loan.LoanPage, error
 type lendReceiver struct{ *receiver }
 
 func (r lendReceiver) Lend(store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string) (lend2.LendResult, error) {
+	return r.lend(store, object, program, accepts, devices, resourceLease, false)
+}
+
+// LendWithGiveUpAfter is Lend with the give_up_after argument: true marks
+// the loan as wanting no holding after it.
+func (r lendReceiver) LendWithGiveUpAfter(store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string, giveUpAfter *bool) (lend2.LendResult, error) {
+	return r.lend(store, object, program, accepts, devices, resourceLease, giveUpAfter != nil && *giveUpAfter)
+}
+
+// DescribeMetadata tells Describe the lend@2 arguments this lender takes
+// beyond the first version's: give_up_after.
+func (r lendReceiver) DescribeMetadata() ([]string, map[string]string) {
+	return nil, map[string]string{"Lend.give_up_after": "true"}
+}
+
+func (r lendReceiver) lend(store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string, giveUpAfter bool) (lend2.LendResult, error) {
 	peer, caller, forbidden, err := r.admit()
 	if err != nil || forbidden {
 		return lendRefuse(lend2.LendOutcomeForbidden, "another account's program"), lendServiceError(err)
@@ -282,7 +298,7 @@ func (r lendReceiver) Lend(store, object, program string, accepts []lend2.Delive
 	}
 	ctx, image := withBorrowerImage(r.ctx, b, r.host.lender.opts.Logf)
 	ctx = context.WithValue(ctx, borrowPeerKey{}, boundBorrower{peer: peer, recheck: r.call.Recheck})
-	result := r.host.lender.Lend(ctx, c, store, object, program, accepts, devices, resourceLease)
+	result := r.host.lender.LendWith(ctx, c, store, object, program, accepts, devices, resourceLease, giveUpAfter)
 	if image.refused.Load() && result.Outcome == lend2.LendOutcomeNotPermitted {
 		result.Detail = borrowerSignatureDetail
 		result.Refusal = &rights.RefusalDetail{Source: rights.RefusalSourceIdentity, Decision: rights.RefusalDecisionDenied, Ask: rights.RefusalAskNone, Action: storage.BorrowAction}

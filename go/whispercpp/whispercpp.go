@@ -22,10 +22,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/openabstractions/abstraction-provider-kit/go/wavfile"
+	"github.com/openabstractions/abstraction-inference/go/wavfile"
 )
 
-// LargeV3Turbo is the only model the review approves: Lemonade's
+// LargeV3Turbo is the only model the review approves: the host's
 // Whisper-Large-v3-Turbo, ggml-large-v3-turbo.bin at the pinned SHA-256.
 const LargeV3Turbo = "Whisper-Large-v3-Turbo"
 
@@ -34,7 +34,8 @@ const LargeV3Turbo = "Whisper-Large-v3-Turbo"
 // stack on crafted input (CVE-2026-29076).
 const FileName = "audio.wav"
 
-// MaxAudioBytes bounds the caller's WAV, transcription@1's input cap (INF-M5).
+// MaxAudioBytes bounds the WAV the provider sends whisper.cpp, the engine's
+// own limit: W1 needs the RIFF size's high byte zero.
 const MaxAudioBytes = 16 << 20
 
 // MaxPromptBytes bounds the prompt field.
@@ -48,6 +49,9 @@ var (
 	ErrForbiddenFlag = errors.New("whisper.cpp: option forbidden by the v1.8.4 review")
 	// ErrAudio reports input audio other than 16-bit PCM WAV within the cap.
 	ErrAudio = errors.New("whisper.cpp: audio must be 16-bit PCM WAV of at most 16 MiB")
+	// ErrTooLong reports a recording longer than one whisper.cpp request
+	// takes; it is also an ErrAudio, and its text names the length.
+	ErrTooLong = errors.New("whisper.cpp: the recording is too long")
 	// ErrForm reports a request field outside the review's bounds.
 	ErrForm = errors.New("whisper.cpp: request outside the v1.8.4 review")
 	// ErrTranscript reports an answer the provider refuses.
@@ -73,7 +77,7 @@ func CheckFlag(word string) error {
 }
 
 // CheckArgs admits exactly `-m <model> --port <port>`, the command line
-// Lemonade gives whisper-server when every whispercpp `*_args` value is empty.
+// the host gives whisper-server when every `*_args` value is empty.
 func CheckArgs(args []string, model string, port int) error {
 	for _, word := range args {
 		if err := CheckFlag(word); err != nil {
@@ -111,18 +115,23 @@ func ForbiddenEnvironment(name string) bool {
 
 // NormalizeWAV decodes the caller's audio and returns the provider's own WAV
 // of the same samples: RIFF/WAVE with format tag 1, 16-bit, mono or stereo,
-// a RIFF size equal to the length minus 8 and at most MaxAudioBytes, re-emitted
-// behind the canonical 44-byte header. Only dr_wav then parses the bytes, and
-// they begin `RIFF` and a size whose high byte is zero, so read as a file
-// path they end within seven characters (W1).
+// a RIFF size equal to the length minus 8, re-emitted behind the canonical
+// 44-byte header, at most MaxAudioBytes. Only dr_wav then parses the bytes,
+// and they begin `RIFF` and a size whose high byte is zero, so read as a
+// file path they end within seven characters (W1). The caller's bytes are
+// charged to its share before they arrive; their only bound here is the
+// canonical WAV's, and a recording past it is ErrTooLong. Its text names the
+// engine, the limit and the minutes of this recording's format that fit, for
+// the provider's log line.
 func NormalizeWAV(data []byte) ([]byte, error) {
-	format, samples, err := wavfile.Decode(data, MaxAudioBytes)
+	format, out, err := wavfile.Canonical(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAudio, err)
 	}
-	out, err := wavfile.Encode(format, samples)
-	if err != nil || len(out)-8 >= 1<<24 {
-		return nil, fmt.Errorf("%w: re-encoding", ErrAudio)
+	if most := MaxAudioBytes + 7; len(out) > most {
+		perSecond := float64(format.Rate) * float64(format.Channels) * 2
+		minutes := float64(most-wavfile.HeaderBytes) / perSecond / 60
+		return nil, fmt.Errorf("%w: %w: whisper.cpp takes a WAV of at most %d bytes, %.1f minutes at this recording's %d Hz and %d channels", ErrAudio, ErrTooLong, most, minutes, format.Rate, format.Channels)
 	}
 	return out, nil
 }
@@ -200,7 +209,7 @@ func NewForm(model string, audio []byte, language, prompt string, temperature *f
 
 // Body is the multipart form the provider sends: model, the WAV as file
 // FileName of type audio/wav, response_format, language, and prompt and
-// temperature when set. Nothing else reaches whisper-server through Lemonade.
+// temperature when set. Nothing else reaches whisper-server through its host.
 func (r Form) Body() ([]byte, string) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)

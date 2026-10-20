@@ -43,11 +43,6 @@ type ImageConfig struct {
 	Admit           inference.Admitter
 	StoreRoot       string
 	RecordPath      string
-	// MaxImageBytes bounds each edit input image (inference
-	// Config.MaxImageBytes); zero selects inference.DefaultMaxImageBytes. A
-	// guarded HTTP client that reads request bodies bounds them by the same
-	// value.
-	MaxImageBytes int64
 	// ImageFields maps the image extensions Host declares to request fields
 	// of an OpenAI-compatible Host (inference.Config.ImageFields).
 	ImageFields func(extensions map[string]string) (map[string]any, string)
@@ -87,7 +82,6 @@ type EngineConfig struct {
 	StoreRoot           string
 	RecordPath          string
 	AuditPath           string
-	MaxImageBytes       int64
 	// ImageFields is ImageConfig's: the image extensions Host declares,
 	// mapped to request fields of an OpenAI-compatible Host.
 	ImageFields func(extensions map[string]string) (map[string]any, string)
@@ -103,14 +97,17 @@ func DefaultAuditPath(recordPath string) string {
 	return strings.TrimSuffix(recordPath, filepath.Ext(recordPath)) + "-audit.jsonl"
 }
 
-const imageLimit = 20 << 20
-
-// Audio bounds: transcription input (INF-M5) and one speech delivery
-// (inference's MaxSpeechBytes default).
+// imageLimit bounds one generated image, and speechLimit one speech
+// delivery (inference's MaxSpeechBytes default).
 const (
-	audioLimit  = 16 << 20
+	imageLimit  = 20 << 20
 	speechLimit = 64 << 20
 )
+
+// inputLimit is the largest input the runtime stages here: the share of the
+// request table that counts it when the provider reads it. The provider
+// sets no size of its own on a model input.
+var inputLimit = listen.NewRequestTable().CallerShareBytes()
 
 // DesignatedContent is a provider's content store served on its own
 // endpoint: content-reader@1 and content-writer@1 answer only the
@@ -211,12 +208,20 @@ func (c *DesignatedContent) ResolveContent(ctx context.Context, subject inferenc
 	if !ok || ref.Size < 1 || ref.Size > max {
 		return nil, inference.ContentUnavailable
 	}
+	if charge := inference.ChargeOf(ctx); charge != nil && charge(ref.Size) != nil {
+		return nil, inference.ContentUnavailable
+	}
 	file, err := os.Open(c.Store.Path(ref))
 	if err != nil {
 		return nil, inference.ContentUnavailable
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, max+1))
+	data := make([]byte, ref.Size+1)
+	n, err := io.ReadFull(file, data)
+	if err == io.ErrUnexpectedEOF {
+		err = nil
+	}
+	data = data[:n]
 	if err != nil || int64(len(data)) != ref.Size || int64(len(data)) > max {
 		return nil, inference.ContentUnavailable
 	}
@@ -245,7 +250,7 @@ func NewImage(cfg ImageConfig) (*Host, error) {
 	}
 	return newEngine(EngineConfig{Endpoint: cfg.Endpoint, RuntimePrograms: cfg.RuntimePrograms, Host: cfg.Host, Profiles: []string{router.ProfileImage},
 		ImageEngine: cfg.Engine, HTTP: cfg.HTTP, Admit: cfg.Admit, StoreRoot: cfg.StoreRoot, RecordPath: cfg.RecordPath, AuditPath: cfg.AuditPath,
-		MaxImageBytes: cfg.MaxImageBytes, ImageFields: cfg.ImageFields, Record: cfg.Record, OnError: cfg.OnError,
+		ImageFields: cfg.ImageFields, Record: cfg.Record, OnError: cfg.OnError,
 		EngineBindings: cfg.EngineBindings}, false)
 }
 
@@ -304,14 +309,14 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 		}
 	}
 	// The content writer takes the largest object the declared profiles
-	// stage or publish: image inputs and outputs, transcription input,
-	// speech output.
+	// stage or publish: image and transcription inputs, image and speech
+	// output.
 	writerLimit := int64(0)
 	if serves(router.ProfileImage) {
-		writerLimit = max(writerLimit, imageLimit)
+		writerLimit = max(writerLimit, inputLimit, imageLimit)
 	}
 	if serves(router.ProfileTranscription) {
-		writerLimit = max(writerLimit, audioLimit)
+		writerLimit = max(writerLimit, inputLimit)
 	}
 	if serves(router.ProfileSpeech) {
 		writerLimit = max(writerLimit, speechLimit)
@@ -344,8 +349,7 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 			}
 			return cfg.HTTP, nil
 		},
-		MaxImageBytes: cfg.MaxImageBytes, MaxAudioBytes: audioLimit, MaxSpeechBytes: speechLimit,
-		ImageFields: cfg.ImageFields, ImageFieldsHost: cfg.Host,
+		MaxSpeechBytes: speechLimit, ImageFields: cfg.ImageFields, ImageFieldsHost: cfg.Host,
 		Decide: func(ctx context.Context, subject inference.Subject, action, resource string) (string, error) {
 			if ctx.Err() != nil {
 				return "", ctx.Err()
@@ -384,6 +388,7 @@ func newEngine(cfg EngineConfig, exact bool) (*Host, error) {
 	h.Service.EngineBindings = cfg.EngineBindings
 	h.models = newModelList(cfg.Host, slices.Clone(cfg.Host.HostProfiles()))
 	h.Service.Models = h.models.forCall
+	h.Service.ParkedModels = h.models.forParkedCall
 	return h, nil
 }
 

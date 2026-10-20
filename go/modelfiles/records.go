@@ -1,6 +1,10 @@
 package modelfiles
 
-import models "github.com/openabstractions/abstraction-storage/go/modelfiles"
+import (
+	"context"
+
+	models "github.com/openabstractions/abstraction-storage/go/modelfiles"
+)
 
 type SpanRecord = models.SpanRecord
 
@@ -16,8 +20,8 @@ func (r *SpanRecords) Lookup(digest string) (SpanRecord, bool) {
 	return (*models.SpanRecords)(r).Lookup(digest)
 }
 
-func (r *SpanRecords) Put(record SpanRecord) error {
-	return (*models.SpanRecords)(r).Put(record)
+func (r *SpanRecords) Put(ctx context.Context, record SpanRecord) error {
+	return (*models.SpanRecords)(r).Put(ctx, record)
 }
 
 func FileBinding(h uintptr) (string, error) { return models.FileBinding(h) }

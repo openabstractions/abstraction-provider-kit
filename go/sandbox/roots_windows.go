@@ -21,8 +21,8 @@ import (
 // one non-inherited Attributes entry on the system drive's root and on the
 // profiles folder for the capability of each app whose box declaration
 // carries the ancestor-attributes widening. serve's `host sandbox-roots`
-// and the per-machine installer reach it through GrantRootAttributes and
-// RevokeRootAttributes alone.
+// and the per-machine installer reach it through GrantRootAttributes,
+// GrantRootAttributesKeeping and RevokeRootAttributes alone.
 
 // legacyRootCapabilitySID is the capability every OA container carried
 // before 0.9.0, supervision.ContainerCapabilitySID, derived from the name
@@ -103,10 +103,20 @@ var rootOps = struct {
 // failure names its folder and SID; the record keeps every SID whose entry
 // may remain.
 func GrantRootAttributes(sids []string) (entries []RootEntry, notes []string, err error) {
+	return GrantRootAttributesKeeping(sids, nil)
+}
+
+// GrantRootAttributesKeeping is GrantRootAttributes for sids, and leaves the
+// entries of kept as they are: each stays on the roots that hold it, is
+// written on no other root, and stays in the machine record so a later
+// install can take it back. entries reports where each of kept is present
+// after the call.
+func GrantRootAttributesKeeping(sids, kept []string) (entries []RootEntry, notes []string, err error) {
 	if !rootOps.elevated() {
 		return nil, nil, errAdministrator
 	}
-	for _, sid := range sids {
+	kept = slices.DeleteFunc(slices.Clone(kept), func(sid string) bool { return slices.Contains(sids, sid) })
+	for _, sid := range append(slices.Clone(sids), kept...) {
 		if !isDerivedCapability(sid) {
 			return nil, nil, fmt.Errorf("sandbox: %q is no app capability SID", sid)
 		}
@@ -131,11 +141,11 @@ func GrantRootAttributes(sids []string) (entries []RootEntry, notes []string, er
 	}
 	stale := []string{legacyRootCapabilitySID}
 	for _, sid := range record.Granted {
-		if !slices.Contains(sids, sid) && !slices.Contains(stale, sid) {
+		if !slices.Contains(sids, sid) && !slices.Contains(kept, sid) && !slices.Contains(stale, sid) {
 			stale = append(stale, sid)
 		}
 	}
-	keep := slices.Clone(sids)
+	keep := append(slices.Clone(sids), kept...)
 	for _, sid := range stale {
 		if sid != legacyRootCapabilitySID {
 			keep = append(keep, sid)
@@ -174,7 +184,19 @@ func GrantRootAttributes(sids []string) (entries []RootEntry, notes []string, er
 			out = append(out, RootEntry{Path: root, SID: sid, Changed: changed, Present: true})
 		}
 	}
-	final := slices.Clone(sids)
+	for _, sid := range kept {
+		for _, root := range roots {
+			present, err := rootOps.present(root, sid)
+			if err != nil {
+				problems = append(problems, fmt.Errorf("read %s on %s: %w", sid, root, err))
+				continue
+			}
+			if present {
+				out = append(out, RootEntry{Path: root, SID: sid, Present: true})
+			}
+		}
+	}
+	final := append(slices.Clone(sids), kept...)
 	for _, sid := range remaining {
 		if sid != legacyRootCapabilitySID && !slices.Contains(final, sid) {
 			final = append(final, sid)

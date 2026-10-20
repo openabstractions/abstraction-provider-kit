@@ -5,10 +5,12 @@ package enginechannel
 import (
 	"errors"
 	"os"
+	"strconv"
 )
 
 // NewHandoff makes the channel as two pipes, one each way; the engine
-// inherits its ends as descriptors 3 (it reads) and 4 (it writes).
+// inherits its ends at the numbers this process holds them by, and
+// Environment names them: the one it reads, then the one it writes.
 func NewHandoff() (*Handoff, error) {
 	engineReads, launcherWrites, err := os.Pipe()
 	if err != nil {
@@ -19,10 +21,10 @@ func NewHandoff() (*Handoff, error) {
 		return nil, errors.Join(err, engineReads.Close(), launcherWrites.Close())
 	}
 	return &Handoff{
-		conn:   pipeConn{r: launcherReads, w: launcherWrites},
-		env:    "3,4",
-		files:  []*os.File{engineReads, engineWrites},
-		engine: func() error { return errors.Join(engineReads.Close(), engineWrites.Close()) },
+		conn:    pipeConn{r: launcherReads, w: launcherWrites},
+		env:     strconv.Itoa(int(engineReads.Fd())) + "," + strconv.Itoa(int(engineWrites.Fd())),
+		inherit: []uintptr{engineReads.Fd(), engineWrites.Fd()},
+		engine:  func() error { return errors.Join(engineReads.Close(), engineWrites.Close()) },
 	}, nil
 }
 

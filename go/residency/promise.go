@@ -6,15 +6,17 @@ package residency
 // every allocation exists, and a part still filling is lent as a promise
 // with a ready pipe. The lender writes one byte on that pipe when the part's
 // lane has uploaded every byte and checked each span against the record,
-// and closes it with no byte when the fill fails. Once the whole fill has
-// matched the record, each loan with a promise part of the form reads p on
-// its ended pipe.
+// and closes it with no byte when the fill fails. A loan of a form whose
+// record holds the file's binding reads p on its ended pipe when the fill
+// ends with every span matching; any other reads it once the proof behind
+// the load has passed (ended.go).
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -43,11 +45,17 @@ type promiseFill struct {
 	finished  bool
 	filled    map[*deviceAlloc]bool
 	waiting   map[*deviceAlloc][]*os.File
+	// held marks the lanes that read a span other than their record; their
+	// ready pipes wait for the proof behind the load (settleHeld).
+	held map[*deviceAlloc]bool
+	// heldEnd is the proof's word on the held lanes: 0 while it runs, 1
+	// when the whole object proved its digest, -1 otherwise.
+	heldEnd int
 }
 
 func newPromiseFill(allocs int) *promiseFill {
 	return &promiseFill{allocated: make(chan struct{}), done: make(chan struct{}), left: allocs,
-		filled: map[*deviceAlloc]bool{}, waiting: map[*deviceAlloc][]*os.File{}}
+		filled: map[*deviceAlloc]bool{}, waiting: map[*deviceAlloc][]*os.File{}, held: map[*deviceAlloc]bool{}}
 }
 
 // madeOne counts one allocation made and exported.
@@ -77,13 +85,62 @@ func (p *promiseFill) laneFilled(a *deviceAlloc) {
 	}
 }
 
+// laneHeld marks a's lane as one that read a span other than its record:
+// a is not filled, and its ready pipes wait for settleHeld.
+func (p *promiseFill) laneHeld(a *deviceAlloc) {
+	p.mu.Lock()
+	p.held[a] = true
+	p.mu.Unlock()
+}
+
+// settleHeld ends the wait of the held lanes once: their ready pipes read
+// their byte when proven is set, the whole object having proved its digest,
+// and close with no byte otherwise. A later call changes nothing.
+func (p *promiseFill) settleHeld(proven bool) {
+	p.mu.Lock()
+	if p.heldEnd != 0 {
+		p.mu.Unlock()
+		return
+	}
+	p.heldEnd = -1
+	if proven {
+		p.heldEnd = 1
+	}
+	var waiting []*os.File
+	for a := range p.held {
+		waiting = append(waiting, p.waiting[a]...)
+		delete(p.waiting, a)
+	}
+	p.mu.Unlock()
+	for _, w := range waiting {
+		if proven {
+			//unchecked: an engine that closed its ready end has nothing to wait for
+			w.Write([]byte{1})
+		}
+		//unchecked: closing the lender's own write end
+		w.Close()
+	}
+}
+
 // finish ends the fill with err: every ready pipe still waiting closes
-// with no byte when err is set, and with its byte otherwise.
+// with no byte when err is set, and with its byte otherwise, except those
+// of held lanes, which wait for settleHeld after a fill without error.
 func (p *promiseFill) finish(err error) {
 	p.mu.Lock()
 	p.err, p.finished = err, true
+	if err != nil && p.heldEnd == 0 {
+		p.heldEnd = -1
+	}
 	waiting := p.waiting
 	p.waiting = map[*deviceAlloc][]*os.File{}
+	if err == nil {
+		for a := range p.held {
+			if ws, ok := waiting[a]; ok && p.heldEnd == 0 {
+				p.waiting[a] = ws
+				delete(waiting, a)
+			}
+		}
+	}
 	p.mu.Unlock()
 	for _, ws := range waiting {
 		for _, w := range ws {
@@ -107,6 +164,10 @@ func (p *promiseFill) ready(a *deviceAlloc) (*os.File, error) {
 	switch {
 	case p.finished && p.err != nil:
 		return nil, fmt.Errorf("%w: the fill failed: %v", errGivenUp, p.err)
+	case p.held[a] && p.heldEnd < 0:
+		return nil, fmt.Errorf("%w: a span of its weights differs from their record", errGivenUp)
+	case p.held[a] && p.heldEnd == 0:
+		// Waits for the proof behind the load, also after the fill ended.
 	case p.finished || p.filled[a]:
 		return nil, nil
 	}
@@ -128,12 +189,43 @@ func (p *promiseFill) pending() bool {
 	}
 }
 
+// filling reports whether d's fill goes on after its first loan.
+func (d *deviceForm) filling() bool {
+	return d.promise != nil && d.promise.pending()
+}
+
 // laneFilled is the fill's word that a's lane ended: every byte of a is
 // uploaded and checked.
 func (d *deviceForm) laneFilled(a *deviceAlloc) {
 	if d.promise != nil {
 		d.promise.laneFilled(a)
 	}
+}
+
+// laneHeld is the fill's word that a's lane ended having read a span other
+// than its record.
+func (d *deviceForm) laneHeld(a *deviceAlloc) {
+	if d.promise != nil {
+		d.promise.laneHeld(a)
+	}
+}
+
+// settleHeld ends the wait of d's held lanes (promiseFill.settleHeld).
+func (d *deviceForm) settleHeld(proven bool) {
+	if d.promise != nil {
+		d.promise.settleHeld(proven)
+	}
+}
+
+// filledWell reports that d's fill ended without an error; a fill that
+// ended before the loan did.
+func (d *deviceForm) filledWell() bool {
+	if d.promise == nil {
+		return true
+	}
+	d.promise.mu.Lock()
+	defer d.promise.mu.Unlock()
+	return d.promise.finished && d.promise.err == nil
 }
 
 // waitFilled waits for d's fill when it goes on after the loan, and
@@ -155,13 +247,30 @@ func (d *deviceForm) stopFill() {
 	}
 }
 
-// lendsEarly reports whether the role p's object may be lent while it is
-// filled: OA's span record holds it for the file's binding, and the binding
-// has a change journal, so the fill proves every span against the record
-// as it reads it and no proof runs behind the load.
-func (l *Lender) lendsEarly(p Part, binding string) bool {
-	_, ok := recordFor(l.opts.Records, p, binding)
-	return ok && modelfiles.BindingJournaled(binding)
+// notEarly answers why the role d's object may not be lent while it is
+// filled, or "" when it may: OA's span record holds the object, so the fill
+// proves every span it reads against the record before the engine may use
+// it, and the file's binding has a change journal. A record that does not
+// name this file yet has the spans the fill does not read proven behind the
+// load. The words are the log line's and the model page's.
+func (l *Lender) notEarly(d *deviceForm) string {
+	binding := d.binding
+	if l.opts.Records == nil {
+		return "the span record folder is unavailable"
+	}
+	if r := d.spanRecord(l.opts.Records); r.want == nil {
+		if r.found {
+			return "its span record is of other bytes; this load's proof writes it again"
+		}
+		return "no span record of its bytes yet; this load's proof writes one"
+	}
+	switch {
+	case binding == "":
+		return "its file's identity could not be read"
+	case !modelfiles.BindingJournaled(binding):
+		return "its file's volume keeps no change journal"
+	}
+	return ""
 }
 
 // fillEarly runs d's fill on its own context, which only d's free ends, and
@@ -176,14 +285,31 @@ func (l *Lender) fillEarly(ctx context.Context, model string, d *deviceForm, log
 		return l.fillBuffers(fill, model, streams, piece)
 	}
 	go func() {
-		chunks, _, err := fillAllocations(fill, d, d.file, l.opts.Records)
+		chunks, behind, err := fillAllocations(fill, d, d.file, l.opts.Records)
 		if err == nil {
 			d.chunks = chunks
-			d.proven.Store(true)
+			d.proven.Store(behind == nil)
 		}
 		d.promise.finish(err)
 		logged(err)
 		l.earlyFilled(model, d, err)
+		// The fill's read buffers go back to the system once its loans
+		// read their release byte.
+		debug.FreeOSMemory()
+		if err != nil || behind == nil {
+			d.settle()
+		}
+		if err == nil && behind != nil {
+			// The proof begins as the fill ends. Its loans read p only once
+			// it has passed, and it runs at normal priority while one
+			// waits for that.
+			if d.mismatched.Load() {
+				l.logf("residency: a span of %s differs from its record; the whole object is hashed from disk", model)
+			} else {
+				l.logf("residency: %s's span record does not name its file as it is now; the bytes the fill did not read are proven behind the load", model)
+			}
+			l.behind.Go(func() { l.proveBehind(model, d, behind) })
+		}
 	}()
 	select {
 	case <-d.promise.allocated:
@@ -203,19 +329,37 @@ func (l *Lender) fillEarly(ctx context.Context, model string, d *deviceForm, log
 }
 
 // earlyFilled ends a fill that went on after its form was lent. A fill that
-// matched the record writes p to the ended pipe of every loan whose promise
-// parts are all proven now. Bytes other than the record's are damage, as a
-// proof behind the load finds it; any other failure gives the holding up,
-// and each engine waiting on a ready pipe reads its end.
+// matched the record writes p to the ended pipe of every loan whose forms
+// are all proven or trusted now. A span other than the record's let the fill
+// go on, and the proof behind the load decides it. Two reads of one span
+// that differed are judged by the whole object from disk; any other failure
+// gives the holding up, and each engine waiting on a ready pipe reads its
+// end.
 func (l *Lender) earlyFilled(model string, d *deviceForm, err error) {
 	if l.earlyEnded != nil {
 		defer l.earlyEnded(model, err)
 	}
 	switch {
 	case err == nil:
-		l.provenLoans()
+		l.releaseLoans()
 	case errors.Is(err, modelfiles.ErrDigest):
-		l.disprove(model, d, err)
+		// Two reads of one span differed during the fill. The whole object
+		// is hashed from disk before the file is marked: a good file gives
+		// up this holding alone.
+		if whole := passWhole(l.ctx, d, d.file, nil, nil, nil, nil); whole == nil {
+			l.holdingDiffers(model, d, err)
+		} else if errors.Is(whole, modelfiles.ErrDigest) {
+			l.disprove(model, d, whole)
+		} else {
+			l.logf("residency: %s's file could not be hashed after its fill failed: %v", model, whole)
+			d.unsettled.Store(true)
+			l.releaseLoans()
+			l.endForms(d)
+			l.deviceFailed(d.dev, err)
+			if h := l.placedWith(model, d); h != nil {
+				l.evict(h, "its fill failed after its first loan: "+err.Error())
+			}
+		}
 	default:
 		l.deviceFailed(d.dev, err)
 		if h := l.placedWith(model, d); h != nil {
@@ -253,26 +397,6 @@ func (d *deviceForm) failed() error {
 		return nil
 	}
 	return fmt.Errorf("%w: its device fill failed: %v", errGivenUp, d.promise.err)
-}
-
-// provenLoans writes p to the ended pipe of every loan with a promise part
-// whose forms' fills have all matched the record.
-func (l *Lender) provenLoans() {
-	l.mu.Lock()
-	var pipes []*endedPipe
-	for _, row := range l.ledger {
-		if row.promised != nil && row.ended != nil && promisesProven(row.promised) {
-			pipes = append(pipes, row.ended)
-		}
-	}
-	l.mu.Unlock()
-	for _, p := range pipes {
-		p.proven()
-	}
-}
-
-func promisesProven(forms []*deviceForm) bool {
-	return !slices.ContainsFunc(forms, func(d *deviceForm) bool { return d.promise.pending() || d.promise.err != nil })
 }
 
 // waitFills waits, for a borrower that takes no promise, until every device

@@ -34,3 +34,31 @@ func DisplayAdapters() ([]string, error) {
 	}
 	return hardware, nil
 }
+
+// AdapterDrivers reads each display adapter's MatchingDeviceId and
+// DriverVersion as "id driver-version", from the registry only.
+func AdapterDrivers() ([]string, error) {
+	class, err := registry.OpenKey(registry.LOCAL_MACHINE, displayClass, registry.ENUMERATE_SUB_KEYS)
+	if err != nil {
+		return nil, err
+	}
+	defer class.Close()
+	names, err := class.ReadSubKeyNames(-1)
+	if err != nil {
+		return nil, err
+	}
+	var drivers []string
+	for _, name := range names {
+		adapter, err := registry.OpenKey(class, name, registry.QUERY_VALUE)
+		if err != nil {
+			continue // the Properties subkey and drivers this account cannot read
+		}
+		id, _, err := adapter.GetStringValue("MatchingDeviceId")
+		version, _, _ := adapter.GetStringValue("DriverVersion")
+		adapter.Close()
+		if err == nil && id != "" {
+			drivers = append(drivers, id+" "+version)
+		}
+	}
+	return drivers, nil
+}

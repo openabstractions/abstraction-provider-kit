@@ -46,10 +46,11 @@ import (
 	identity "github.com/openabstractions/abstraction-identity"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelbytes"
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
-	"github.com/openabstractions/abstraction-provider-kit/go/modelpack"
 	rights "github.com/openabstractions/abstraction-rights/go/abstraction/rights/api"
 	storage "github.com/openabstractions/abstraction-storage/go"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
+	storagepack "github.com/openabstractions/abstraction-storage/go/modelpack"
 )
 
 // ResourceModel is the rights resource of one model, model:<manifest id>,
@@ -125,10 +126,10 @@ type Options struct {
 	Resolver Resolver
 	// Records proves a later fill of the same object by OA's span record
 	// (INF-MS7); nil hashes every fill whole.
-	Records *modelfiles.SpanRecords
+	Records *storagefiles.SpanRecords
 	// Packages is OA's model store; a part it holds an admitted package of
 	// is filled from the package and proved after the loan (INF-MP17).
-	Packages *modelpack.Loader
+	Packages *storagepack.Loader
 	// Hold takes one lease per model per resource (KIT-MR14); nil counts
 	// nothing.
 	Hold Hold
@@ -153,6 +154,9 @@ type Options struct {
 	// Logf receives one line per fill, eviction, loan end and failed group
 	// call; nil is quiet.
 	Logf func(format string, args ...any)
+	// OnBattery reports whether the machine runs from its battery; a proof
+	// behind a load is deferred then. nil is mains power.
+	OnBattery func() (bool, error)
 	// Disproved receives a part read from its extent whose bytes are not
 	// its digest (modelfiles.ErrDigest): the resolver published a digest
 	// the file no longer holds. A memory fill has failed and lent nothing;
@@ -169,11 +173,17 @@ type Lender struct {
 	// filling runs one part's fill at a time, so a fill reads at the disk's
 	// rate and two models never fill at once.
 	filling sync.Mutex
-	// behind counts the proofs running behind loads; Close waits for them.
+	// behind counts the proofs running behind loads and the record writes
+	// they left to retry; Close waits for them.
 	behind sync.WaitGroup
+	// records retries the span records a proof could not write at once.
+	records recordWrites
 	// journalLogged is set once a file's change journal failed to read and
 	// the log said why.
 	journalLogged atomic.Bool
+	// beforeProof, when set (tests), is called as each proof behind a load
+	// begins.
+	beforeProof func(model string)
 	// proved, when set (tests), hears each proof behind a load end.
 	proved func(model string, err error)
 	// earlyEnded, when set (tests), hears each fill that went on after its
@@ -317,6 +327,9 @@ type holding struct {
 	leases []holdingLease
 	stop   chan struct{}
 	gone   bool
+	// kept is set, under the lender's mu, once a loan without
+	// give_up_after was lent from the holding: it stays for its life.
+	kept bool
 	// placed is set, under the lender's mu, once every part is in place.
 	// A device fill that ends before it gives up its form's holding at the
 	// placement; one that ends after it finds the holding placed.
@@ -338,6 +351,17 @@ type resident struct {
 	section *modelfiles.Section
 	keep    func()
 	device  *deviceForm
+	// trusted is set on a section filled from a package whose fill was
+	// proven once on this computer (the catalogue's FillProven).
+	trusted bool
+	// told is set on a section whose package proof tells this lender its
+	// outcome; outcome holds it once told, 0 before.
+	told    bool
+	outcome atomic.Int32
+	// proofEnded, set on a section filled from a package, is closed when
+	// its package proof first tells its outcome.
+	proofEnded chan struct{}
+	endProof   sync.Once
 }
 
 // lent is one ledger row.
@@ -365,6 +389,16 @@ type lent struct {
 	// in loan.Parts.
 	promised []*deviceForm
 	ready    map[int]int64
+	// awaiting is set on a loan whose proven is false: it reads one release
+	// byte before any cause, and released is set once it is written.
+	// unproven are the section parts unproven at Lend.
+	awaiting bool
+	released bool
+	unproven []*resident
+	// giveUpAfter is set on a loan lent with give_up_after: when
+	// it ends, the holding leaves memory once its proof has ended, if
+	// flagged loans alone have borrowed it and nobody borrows it now.
+	giveUpAfter bool
 }
 
 // pendingLoan is one borrow between its limit check and its ledger row.
@@ -405,13 +439,14 @@ func refuse(outcome loan.BorrowOutcome, detail string) loan.BorrowResult {
 // engine, empty for none (STO-N8): the loan joins it to the holding's lease
 // groups (KIT-MR14).
 func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string) loan.BorrowResult {
-	return l.borrow(ctx, c, model, launch, accepts, devices, resourceLease, false)
+	return l.borrow(ctx, c, model, launch, accepts, devices, resourceLease, false, false)
 }
 
 // borrow is Borrow; promise is set for a lend@2 caller whose accepts list
 // promise, which may be lent device parts still being filled.
-// loan@1 has no ready pipe and never lends one.
-func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string, promise bool) loan.BorrowResult {
+// loan@1 has no ready pipe and never lends one. giveUpAfter marks the loan
+// as wanting no holding after it.
+func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, accepts []loan.Delivery, devices []loan.DeviceHandle, resourceLease string, promise, giveUpAfter bool) loan.BorrowResult {
 	switch {
 	case modelfiles.CheckDigest(model) != nil:
 		return refuse(loan.BorrowOutcomeInvalid, "model is not a storage manifest id (sha256: and 64 lower-case hex digits)")
@@ -473,7 +508,7 @@ func (l *Lender) borrow(ctx context.Context, c Caller, model, launch string, acc
 				return *result
 			}
 			var result loan.BorrowResult
-			result, err = l.lend(c, h, launch, resourceLease, reserved, device, promise)
+			result, err = l.lend(c, h, launch, resourceLease, reserved, device, promise, giveUpAfter)
 			if err == nil {
 				return result
 			}
@@ -809,20 +844,37 @@ func (l *Lender) fillPart(ctx context.Context, model string, p Part, mem *shared
 			var err error
 			r, err = l.held(p, mem, func(release func()) (*modelfiles.Section, error) {
 				s, _, err := packages.Fill(l.ctx, rep, p.Digest, p.Length, release)
-				return s, err
+				return (*modelfiles.Section)(s), err
 			})
 			if err == nil {
 				// The proof runs after the loan at idle priority; a damaged
 				// section gives the holding up, and the next borrow fills
-				// it again (INF-MS10).
-				packages.Prove(r.section, rep, func(err error) {
-					l.logf("residency: %s %s failed its proof: %v", model, p.Role, err)
-					l.mu.Lock()
-					h := l.holdings[model]
-					l.mu.Unlock()
-					if h != nil {
-						l.evict(h, "a part failed its proof")
+				// it again. Its outcome releases the loans that
+				// wait for it.
+				// A package proven here reads p at Lend. One never proven
+				// here was checked beside its fill as its spans completed;
+				// its loans read that check's outcome.
+				r.trusted = packages.ProvenHere(rep, p.Digest)
+				r.told = true
+				res := r
+				res.proofEnded = make(chan struct{})
+				packages.ProveTold((*storagefiles.Section)(r.section), rep, func(o storagepack.ProofOutcome, err error) {
+					res.outcome.CompareAndSwap(0, int32(o))
+					defer res.endProof.Do(func() { close(res.proofEnded) })
+					if o == storagepack.ProofDamaged || o == storagepack.ProofCopyDamaged {
+						l.logf("residency: %s %s failed its proof: %v", model, p.Role, err)
+						// The loans of this section read d, whatever release
+						// byte they read before; a later holding's loans of the
+						// same model stay.
+						l.endDamagedWhere(func(row *lent) bool { return slices.Contains(row.unproven, res) })
+						l.mu.Lock()
+						h := l.holdings[model]
+						l.mu.Unlock()
+						if h != nil {
+							l.evict(h, "a part failed its proof")
+						}
 					}
+					l.releaseLoans()
 				})
 				return r, nil
 			}
@@ -831,7 +883,8 @@ func (l *Lender) fillPart(ctx context.Context, model string, p Part, mem *shared
 	}
 	r, err := l.held(p, mem, func(release func()) (*modelfiles.Section, error) {
 		if l.opts.Records != nil {
-			return l.opts.Records.Fill(ctx, p.Extent, p.Digest, release)
+			s, err := l.opts.Records.Fill(ctx, p.Extent, p.Digest, release)
+			return (*modelfiles.Section)(s), err
 		}
 		return modelfiles.Fill(ctx, p.Extent, p.Digest, release)
 	})
@@ -896,11 +949,24 @@ func (l *Lender) evict(h *holding, why string) {
 		l.mu.Unlock()
 		return
 	}
+	l.leave(h)
+	l.mu.Unlock()
+	l.freeGone(h, why)
+}
+
+// leave marks h gone and takes it out of the holdings, under the lender's
+// mu.
+func (l *Lender) leave(h *holding) {
 	h.gone = true
 	if l.holdings[h.model] == h {
 		delete(l.holdings, h.model)
 	}
-	l.mu.Unlock()
+}
+
+// freeGone frees h, which leave marked gone: its sections close, its
+// memory lease ends with the last of them, and its device forms are given
+// up.
+func (l *Lender) freeGone(h *holding, why string) {
 	close(h.stop)
 	h.free()
 	l.logf("residency: %s leaves memory: %s", h.model, why)
@@ -910,7 +976,7 @@ func (l *Lender) evict(h *holding, why string) {
 // caller's process, records the loan and joins its resource lease to the
 // holding's lease groups. device lends a device form's device parts beside
 // its mapping.
-func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserved *pendingLoan, device, promise bool) (loan.BorrowResult, error) {
+func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserved *pendingLoan, device, promise, giveUpAfter bool) (loan.BorrowResult, error) {
 	// A file marked damaged after this holding filled lends nothing more.
 	for _, r := range h.parts {
 		if l.fileDamaged(r.Extent.Path) {
@@ -937,6 +1003,7 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	var forms, promised []*deviceForm
 	var values []uintptr
 	var ready map[int]int64
+	var unproven []*resident
 	undo := func() {
 		for _, s := range sections {
 			s.End()
@@ -996,7 +1063,10 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 		values = append(values, s.Handle())
 		result.Parts = append(result.Parts, loan.Part{Role: r.Role, Digest: r.Digest, Length: r.Length,
 			Delivery: loan.DeliveryMapping, Backing: &b, Handle: int64(s.Handle()), Offset: 0, Writable: false})
-		result.Proven = result.Proven && r.section.Proven()
+		if !r.section.Proven() {
+			result.Proven = false
+			unproven = append(unproven, r)
+		}
 	}
 	end, err := c.Process.Duplicate(lease.Writer().Fd(), leaseAccess)
 	if err != nil {
@@ -1007,7 +1077,7 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	lease.Lent()
 	result.Lease = int64(end)
 	row := &lent{program: c.Program, launch: launch, loan: result, sections: sections, devices: forms, lease: lease, resourceLease: resourceLease,
-		promised: promised, ready: ready}
+		promised: promised, ready: ready, awaiting: !result.Proven, unproven: unproven, giveUpAfter: giveUpAfter}
 	l.mu.Lock()
 	if h.gone || h.damaged || h.checked != h.resets {
 		// A reset or a damaged chunk came while the handles were placed:
@@ -1019,6 +1089,7 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	l.seq++
 	row.seq = l.seq
 	l.ledger[id] = row
+	h.kept = h.kept || !giveUpAfter
 	l.dropReservation(reserved)
 	l.mu.Unlock()
 	go func() {
@@ -1058,6 +1129,9 @@ func (l *Lender) drop(row *lent) bool {
 		d.loanEnded()
 	}
 	l.ungroup(row)
+	if row.giveUpAfter {
+		go l.giveUpAfterProof(row.loan.Model, row.devices, row.unproven)
+	}
 	return true
 }
 

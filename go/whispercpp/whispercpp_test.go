@@ -308,3 +308,25 @@ func readMultipart(t *testing.T, body []byte, contentType string) (map[string]st
 	}
 	return fields, file, name
 }
+
+// A recording longer than whisper.cpp takes in one request is refused
+// naming the minutes of its own format that fit, which the provider logs
+// beside content:too-large. The caller's bytes arrive charged to its share;
+// only the WAV sent to whisper.cpp has a bound here (W1).
+func TestALongRecordingNamesWhisperCPPsLength(t *testing.T) {
+	for _, c := range []struct {
+		channels uint16
+		rate     uint32
+		minutes  string
+	}{{1, 16000, "8.7 minutes"}, {2, 48000, "1.5 minutes"}} {
+		long := wav(1, c.channels, c.rate, 16, make([]byte, MaxAudioBytes))
+		_, err := NormalizeWAV(long)
+		if !errors.Is(err, ErrTooLong) || !errors.Is(err, ErrAudio) || !strings.Contains(err.Error(), c.minutes) {
+			t.Fatalf("%d Hz, %d channels past whisper.cpp's length: %v", c.rate, c.channels, err)
+		}
+	}
+	fits := wav(1, 1, 16000, 16, make([]byte, 32000*60))
+	if _, err := NormalizeWAV(fits); err != nil {
+		t.Fatalf("a minute of speech: %v", err)
+	}
+}

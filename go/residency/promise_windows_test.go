@@ -5,6 +5,7 @@ package residency
 import (
 	"context"
 	"errors"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 	"io"
 	"os"
 	"path/filepath"
@@ -100,7 +101,7 @@ func lendWhileFilling(t *testing.T, change func(*modelfiles.SpanRecord)) (device
 	if change != nil {
 		rec, _ := records.Lookup(m.weights.Digest)
 		change(&rec)
-		if err := records.Put(rec); err != nil {
+		if err := records.Put(t.Context(), rec); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -128,10 +129,10 @@ func lendPromise(t *testing.T, r *deviceRig, m deviceModel) lend2.LendResult {
 // recordedModel records a device model's weights through a first lender,
 // so a second lends them while it fills; it skips on a volume with no
 // change journal.
-func recordedModel(t *testing.T) (deviceModel, *modelfiles.SpanRecords) {
+func recordedModel(t *testing.T) (deviceModel, *storagefiles.SpanRecords) {
 	t.Helper()
 	m := newDeviceModel(t)
-	records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+	records, err := storagefiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,14 +227,20 @@ func TestAFillThatFailsWhileTheSectionsArePlacedIsNeverPlaced(t *testing.T) {
 	}
 }
 
-// A recorded fill lent as promises whose bytes then differ from the record
-// closes every ready pipe still waiting with no byte, writes no p, and ends
-// the loan as damaged: the ended pipe reads d.
-func TestAPromiseWhoseFillDiffersFromItsRecordEndsAsDamaged(t *testing.T) {
-	_, r, gate, got := lendWhileFilling(t, func(rec *modelfiles.SpanRecord) {
+// A record with one changed span digest, bound to its file: the fill goes
+// on past the span that differs, and the loan reads no release byte until
+// the whole object hashed from disk matches its digest. The record is
+// wrong: it is written again from that pass, nothing is marked or fetched,
+// the loan reads p, and it stays open until its Return writes r.
+func TestARecordWithOneChangedSpanIsRewritten(t *testing.T) {
+	m, r, gate, got := lendWhileFilling(t, func(rec *modelfiles.SpanRecord) {
 		// Span 1 lies inside a device part, which the fill reads.
 		rec.Spans[1] = strings.Repeat("0", 64)
 	})
+	proved := make(chan error, 1)
+	r.l.proved = func(_ string, err error) { proved <- err }
+	disproved := false
+	r.l.opts.Disproved = func(string, Part) { disproved = true }
 	ended := r.proc.take(*got.Ended, "ended")
 	t.Cleanup(func() { ended.Close() })
 	var readies []*os.File
@@ -245,18 +252,28 @@ func TestAPromiseWhoseFillDiffersFromItsRecordEndsAsDamaged(t *testing.T) {
 		}
 	}
 	close(gate)
-	if b, err := io.ReadAll(ended); err != nil || string(b) != "d" {
-		t.Fatalf("the ended pipe read %q, %v; want d then end of file, with no p", b, err)
-	}
-	empty := 0
-	for _, f := range readies {
-		if b, err := io.ReadAll(f); err != nil || len(b) > 1 {
-			t.Fatalf("a ready pipe read %q, %v", b, err)
-		} else if len(b) == 0 {
-			empty++
+	for i, f := range readies {
+		if b, err := io.ReadAll(f); err != nil || len(b) != 1 {
+			t.Fatalf("ready pipe %d read %q, %v; want its byte once the whole object is proven", i, b, err)
 		}
 	}
-	if empty == 0 {
-		t.Fatal("every ready pipe read its byte, though a part's bytes differ from the record")
+	if err := <-proved; err != nil {
+		t.Fatalf("the whole-object pass = %v; want the file proven", err)
+	}
+	var b [1]byte
+	if n, err := ended.Read(b[:]); n != 1 || b[0] != 'p' {
+		t.Fatalf("the ended pipe read %q, %v; want p once the whole object is proven", b[:n], err)
+	}
+	if rec, ok := r.l.opts.Records.Lookup(m.weights.Digest); !ok || rec.Spans[1] == strings.Repeat("0", 64) {
+		t.Fatalf("the wrong record was not written again: %+v", rec)
+	}
+	if disproved {
+		t.Fatal("a good file was marked damaged")
+	}
+	if back := r.l.ReturnLoan(r.caller, got.Loan.ID); back.Outcome != lend2.ReturnOutcomeReturned {
+		t.Fatalf("Return = %+v", back)
+	}
+	if rest, err := io.ReadAll(ended); err != nil || string(rest) != "r" {
+		t.Fatalf("the ended pipe read %q after p, %v; want r then end of file", rest, err)
 	}
 }

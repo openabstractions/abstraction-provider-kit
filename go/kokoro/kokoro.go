@@ -23,7 +23,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/openabstractions/abstraction-provider-kit/go/wavfile"
+	"github.com/openabstractions/abstraction-inference/go/wavfile"
 )
 
 // KokoroV1 is the only model the review approves: Lemonade's kokoro-v1

@@ -23,7 +23,7 @@ func TestLaunchServesBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Files: h.Files(), Engine: "test"})
+	p, err := engineproc.Start(engineproc.Spec{Program: program, Env: append(os.Environ(), h.Environment()...), Inherit: h.Inherit(), Engine: "test"})
 	if herr := h.Handed(); err != nil || herr != nil {
 		t.Fatal(err, herr)
 	}

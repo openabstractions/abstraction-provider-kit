@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -39,11 +40,11 @@ func (r *driftReader) ReadAt(p []byte, off int64) (int, error) {
 // A device fill reads each byte it uploads once, uploads it and hashes the
 // same bytes; a trusted (recorded) object's load reads no byte outside its
 // device parts' spans, and an unrecorded object is proven behind the load.
-// A byte that reads wrong the first time fails a recorded fill with
-// ErrDigest, and fails an unrecorded object's proof behind it, with no
-// record written. A byte that reads wrong only on a later read changes
-// nothing a recorded fill uploads; behind an unrecorded fill the proof's
-// re-read finds it, as the uploaded bytes must be the proven bytes.
+// A byte that reads wrong the first time lets the fill go on, and the
+// whole object hashed from disk finds the file good and the copy in memory
+// damaged (errHoldingDiffers), with no record written. A byte that reads
+// wrong only on a later read changes nothing a recorded fill uploads;
+// behind an unrecorded fill the proof's re-read finds the object damaged.
 func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) {
 	const mib = 1 << 20
 	length := int64(150 * mib)
@@ -64,7 +65,7 @@ func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) 
 	part := DevicePart{Offset: 10 * mib, Length: 130 * mib}
 	type result struct {
 		d            *deviceForm
-		records      *modelfiles.SpanRecords
+		records      *storagefiles.SpanRecords
 		fill         error
 		behind       error
 		provenBehind bool
@@ -78,12 +79,12 @@ func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) 
 		return fillBound(t, src, recorded, binding)
 	}
 	fillBound = func(t *testing.T, src *driftReader, recorded bool, bound string) result {
-		records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+		records, err := storagefiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if recorded {
-			if err := records.Put(modelfiles.SpanRecord{Digest: digest, Length: length, Spans: spans, Bindings: []string{binding, weak}}); err != nil {
+			if err := records.Put(t.Context(), storagefiles.SpanRecord{Digest: digest, Length: length, Spans: spans, Bindings: []string{binding, weak}}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -101,7 +102,9 @@ func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) 
 		if r.fill == nil && behind != nil {
 			r.behind, r.provenBehind = behind(context.Background()), true
 		}
-		if recorded && bound == binding && behind != nil {
+		// A first read that differs from the record sends the whole object
+		// to a pass behind the load; a recorded fill has no other.
+		if recorded && bound == binding && behind != nil && !src.firstWrong {
 			t.Fatal("a recorded fill has a proof behind it")
 		}
 		return r
@@ -133,13 +136,17 @@ func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) 
 			} else {
 				uploaded(t, r)
 			}
-			if r := fill(t, &driftReader{data: data, at: at, firstWrong: true}, true); !errors.Is(r.fill, modelfiles.ErrDigest) {
-				t.Fatalf("a recorded fill whose first read differs answered %v, want ErrDigest", r.fill)
+			if r := fill(t, &driftReader{data: data, at: at, firstWrong: true}, true); r.fill != nil || !errors.Is(r.behind, errHoldingDiffers) {
+				t.Fatalf("a recorded fill whose first read differs: fill %v, proof behind it %v, want errHoldingDiffers", r.fill, r.behind)
 			}
 			for _, firstWrong := range []bool{false, true} {
 				r := fill(t, &driftReader{data: data, at: at, firstWrong: firstWrong}, false)
-				if r.fill != nil || !errors.Is(r.behind, modelfiles.ErrDigest) {
-					t.Fatalf("first read wrong %v: fill %v, proof behind it %v, want the proof's ErrDigest", firstWrong, r.fill, r.behind)
+				want := modelfiles.ErrDigest
+				if firstWrong {
+					want = errHoldingDiffers
+				}
+				if r.fill != nil || !errors.Is(r.behind, want) {
+					t.Fatalf("first read wrong %v: fill %v, proof behind it %v, want %v", firstWrong, r.fill, r.behind, want)
 				}
 				if _, ok := r.records.Lookup(digest); ok {
 					t.Fatal("a refused proof wrote a record")
@@ -163,16 +170,17 @@ func TestADeviceFillRefusesBytesThatReadDifferentlyFromTheirProof(t *testing.T) 
 	})
 	t.Run("a record of a file without a change journal", func(t *testing.T) {
 		// The load goes on at once and the proof behind it reads the spans
-		// the fill did not: a byte the fill read is not read again, and one
-		// outside the device parts that differs fails the proof.
+		// the fill did not: a byte the fill read is not read again. One
+		// outside the device parts that reads wrong once sends the proof to
+		// the whole object, which reads right and proves the file.
 		src := &driftReader{data: data, at: 64*mib + 5}
 		r := fillBound(t, src, true, weak)
 		if r.fill != nil || r.behind != nil || !r.provenBehind || src.reads.Load() != 1 {
 			t.Fatalf("fill %v, proof behind it %v (ran %v), the fill's byte read %d times", r.fill, r.behind, r.provenBehind, src.reads.Load())
 		}
 		uploaded(t, r)
-		if r := fillBound(t, &driftReader{data: data, at: 148 * mib, firstWrong: true}, true, weak); r.fill != nil || !errors.Is(r.behind, modelfiles.ErrDigest) {
-			t.Fatalf("fill %v, proof behind it %v, want the proof's ErrDigest", r.fill, r.behind)
+		if r := fillBound(t, &driftReader{data: data, at: 148 * mib, firstWrong: true}, true, weak); r.fill != nil || r.behind != nil {
+			t.Fatalf("fill %v, proof behind it %v, want the whole object proven", r.fill, r.behind)
 		}
 	})
 	t.Run("outside the device parts", func(t *testing.T) {

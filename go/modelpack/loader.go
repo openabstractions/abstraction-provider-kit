@@ -50,6 +50,19 @@ func (l *Loader) Prove(s *modelfiles.Section, r Representation, damaged func(err
 	(*packs.Loader)(l).Prove((*files.Section)(s), r, damaged)
 }
 
+// ProofOutcome is how a section's proof ended (packs.ProofOutcome).
+type ProofOutcome = packs.ProofOutcome
+
+const (
+	ProofProven      = packs.ProofProven
+	ProofDamaged     = packs.ProofDamaged
+	ProofDeferred    = packs.ProofDeferred
+	ProofQueued      = packs.ProofQueued
+	ProofReadFailed  = packs.ProofReadFailed
+	ProofStopped     = packs.ProofStopped
+	ProofCopyDamaged = packs.ProofCopyDamaged
+)
+
 func (l *Loader) ReadsByPath(object, path string, size int64, engine string) {
 	(*packs.Loader)(l).ReadsByPath(object, path, size, engine)
 }

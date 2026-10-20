@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -59,12 +60,12 @@ func TestADeviceFillStopsMidwayOnCancelAndOnAFailedRead(t *testing.T) {
 		for _, cancel := range []bool{false, true} {
 			name := map[bool]string{false: "first", true: "recorded"}[recorded] + "," + map[bool]string{false: "failed read", true: "cancel"}[cancel]
 			t.Run(name, func(t *testing.T) {
-				records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+				records, err := storagefiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
 				if err != nil {
 					t.Fatal(err)
 				}
 				if recorded {
-					if err := records.Put(modelfiles.SpanRecord{Digest: digest, Length: length, Spans: spans}); err != nil {
+					if err := records.Put(t.Context(), storagefiles.SpanRecord{Digest: digest, Length: length, Spans: spans}); err != nil {
 						t.Fatal(err)
 					}
 				}

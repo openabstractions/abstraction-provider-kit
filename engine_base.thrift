@@ -26,6 +26,9 @@ const i32 frame_reserve = 4096
 // The alignment of every lent region. Metal's bytesNoCopy, Windows section
 // views and mmap map an aligned region in place.
 const i32 region_alignment = 65536
+// The service an engine's ready frame lists when it paces its input streams
+// with credit frames (KIT-EI6).
+const string flow_service = "abstraction.provider/engine-flow@1"
 
 // DoneReason is how a call without a result of its own ended.
 enum DoneReason { finished = 1, cancelled = 2, refused = 3, failed = 4, unsupported = 5 }(unknown="grant",reader="validate")
@@ -84,7 +87,7 @@ struct Fault {
 // FrameKind is what one frame of the engine channel carries (ruling 8;
 // KIT-EI5). A record stream's chunk carries one record. The launcher writes call, chunk, end and cancel; the engine's SDK
 // writes ready, chunk, event, reply and fault.
-enum FrameKind { ready = 1, call = 2, chunk = 3, end = 4, cancel = 5, event = 6, reply = 7, fault = 8 }(unknown="refuse",reader="act")
+enum FrameKind { ready = 1, call = 2, chunk = 3, end = 4, cancel = 5, event = 6, reply = 7, fault = 8, credit = 9 }(unknown="refuse",reader="act")
 
 struct Arg {
  1: required i32 param(range="1..32767")
@@ -111,7 +114,7 @@ struct Frame {
  8: optional Done done(omit="absent")
  9: optional Fault fault(omit="absent")
  10: optional list<ServiceState> services(length="..64",omit="zero")
-}(unknown_fields="refuse",doc="One frame body of the engine channel. request names the call, 1 and up, chosen by the launcher; ready and fault use 0. ready lists a ServiceState for each service the engine serves. call names the service, method and args. chunk carries bytes of the stream param: the launcher's for an input stream, ending with end for that param, and one flush of the engine's output stream. event carries one events record's encoding. reply ends a call: bytes is the result record's encoding, or done says how a call without a result of its own ended or why any call did not finish. fault carries a failure beneath every request.")
+}(unknown_fields="refuse",doc="One frame body of the engine channel. request names the call, 1 and up, chosen by the launcher; ready and fault use 0. ready lists a ServiceState for each service the engine serves. call names the service, method and args. chunk carries bytes of the stream param: the launcher's for an input stream, ending with end for that param, and one flush of the engine's output stream. event carries one events record's encoding. reply ends a call: bytes is the result record's encoding, or done says how a call without a result of its own ended or why any call did not finish. fault carries a failure beneath every request. credit, from the engine, says its handler took the oldest unacknowledged chunk of input stream param of call request; the launcher's credit with request 0 turns credits on (KIT-EI6).")
 
 service Base {
  Loaded load(1: Load request, 2: lend2.Loan model(view="loan"))(doc="Load a model at runtime, with the process warm. model's parts are read-only views of the regions OA holds, in the order the engine loads them (KIT-MB4); the engine maps or imports each in place.")

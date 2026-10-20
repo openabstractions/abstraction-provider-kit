@@ -66,19 +66,16 @@ func (o *Owned) Ready(ctx context.Context) error {
 		}
 		return err
 	}
-	if waitErr := o.Process.directChildReadinessError(); waitErr != nil || o.Sockets == nil {
-		return waitErr
+	if o.Sockets == nil {
+		return nil
 	}
 	err := o.Sockets()
-	if waitErr := o.Process.directChildReadinessError(); waitErr != nil {
-		return waitErr
-	}
 	if o.Process.NetworkDenied() {
 		if errors.Is(err, enginelaunch.ErrSocketsUnread) {
 			if o.Report != nil {
 				o.Report(fmt.Errorf("%s: the kernel denies the engine the network; its socket diagnostic read nothing: %w", o.Name, err))
 			}
-			return o.Process.directChildReadinessError()
+			return nil
 		}
 		if err != nil {
 			return refusal.New(o.SocketWord, "%s: a socket despite the kernel's network deny: %v", o.Name, err)
@@ -89,7 +86,7 @@ func (o *Owned) Ready(ctx context.Context) error {
 		return refusal.New(o.SocketWord, "%v", err)
 	}
 	go o.watch()
-	return o.Process.directChildReadinessError()
+	return nil
 }
 
 // watch checks the sockets of an engine without the kernel's deny again
@@ -108,34 +105,18 @@ func (o *Owned) watch() {
 		select {
 		case <-o.Process.exited:
 			return
-		case <-o.Process.directWaitFailed:
-			return
 		case <-ticker.C:
-		}
-		if o.Process.directChildReadinessError() != nil {
-			return
 		}
 		if err := o.Sockets(); err != nil {
 			select {
 			case <-o.Process.exited:
 				return
-			case <-o.Process.directWaitFailed:
-				return
 			default:
-			}
-			if o.Process.directChildReadinessError() != nil {
-				return
 			}
 			if o.AfterFailedCheck != nil {
 				o.AfterFailedCheck()
 			}
-			if o.Process.directChildReadinessError() != nil {
-				return
-			}
 			resident := o.Resident == nil || o.Resident()
-			if o.Process.directChildReadinessError() != nil {
-				return
-			}
 			if resident && o.Report != nil {
 				o.Report(refusal.New(o.SocketWord, "%s: %v; the engine runs without the kernel's network deny: %s", o.Name, err, o.sampled()))
 			}

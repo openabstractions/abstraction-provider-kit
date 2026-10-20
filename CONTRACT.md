@@ -18,8 +18,12 @@ The conventions every OA contract carries are stated once in [CONVENTIONS.md](ht
 built; an empty environment is refused and nothing is inherited. On Windows
 the engine MUST be assigned to a job with kill-on-close before its code runs,
 with the caller's per-process memory limit, and its exit MUST read as ended
-only once every process of the job is confirmed gone. Outside Windows the
-engine is a direct child and a memory limit is refused.
+only once every process of the job is confirmed gone. On Linux and macOS
+the engine starts under `supervision.Start` in a process group whose keeper
+ends it when the provider ends (facade FAC-P6); its exit reads as ended once
+the group is confirmed empty, and a memory limit is refused by name.
+`Spec.Inherit` passes the engine channel's descriptors at their own numbers,
+and `ABSTRACTION_ENGINE=oa-engine:<read>,<write>` names them.
 
 ## [KIT-P2] The engine's log
 
@@ -81,7 +85,10 @@ the kernel refuses every network socket it or a child opens, and
   `network*`, and allows `network*` on AF_UNIX sockets: a connect and a TCP
   bind fail in the call (`EPERM`).
 
-AF_UNIX path sockets and handles the engine inherits cross the deny. A
+AF_UNIX path sockets and handles the engine inherits cross the deny.
+`engineproc` passes the deny to supervision as `Options.DenyNetwork`
+(facade FAC-P6), and `engineproc.ErrNetworkDeny` is
+`supervision.ErrNetworkDeny`. A
 kernel that refuses the deny fails the start with `ErrNetworkDeny`; the
 engine never starts without it instead. A provider that starts an engine
 without the deny records why, in its log and in `Owned.Sampled`, and keeps
@@ -308,7 +315,10 @@ record lists and no declaration names, and the entry of the capability every
 container carried before 0.9.0. A record that cannot be read is replaced,
 and every exact root entry of a derived capability on either folder counts as
 recorded. A revoke that fails returns an error naming the folder and the SID,
-and the record keeps that SID, so the next install removes the entry. Removing the root entry altogether, once the upstream
+and the record keeps that SID, so the next install removes the entry.
+`GrantRootAttributesKeeping` does the same for its first list and leaves each
+capability of its second list on the folders that hold its entry, on no other
+folder, and in the record. Removing the root entry altogether, once the upstream
 fixes are released and pinned, stays in 0.10.0. Tests:
 `TestRootAttributesOnAFolder`,
 `TestRootEntriesFollowTheDeclarationsAndRepairAFailedRevoke`,
@@ -1026,8 +1036,9 @@ named-pipe transport under a random name, with this account's door and an
 instance limit of one; the launcher opens the client end itself at
 identification-only impersonation level (identity `listen.HandedPipe`) and
 the engine inherits it through the start's handle list. Elsewhere it is two
-pipes, which the engine inherits as descriptors 3 and 4. `ABSTRACTION_ENGINE`
-names the engine's end: `oa-engine:<H>` or `oa-engine:3,4`. The engine's end
+pipes, which the engine inherits through `Spec.Inherit` at the numbers the
+launcher holds them by. `ABSTRACTION_ENGINE` names the engine's end:
+`oa-engine:<H>`, or `oa-engine:<read>,<write>` with those numbers. The engine's end
 has one other end, the launcher's, so no peer check applies.
 
 Each frame body is one `Frame`, at most identity's `ipc_default_max_frame`
@@ -1046,6 +1057,31 @@ characters removed. The generated `<Service>Client` calls a running engine's
 handlers over it. When the launcher closes its end, `serve` cancels every
 running call, waits for its handler and returns. Held by `enginechannel`'s
 `TestLaunchServesBase`, on the platform the test runs on.
+
+
+## [KIT-EI6] Input pacing
+
+An engine whose SDK paces its input lists `abstraction.provider/engine-flow@1` in its
+`ready` frame. A launcher that reads it sends one `credit` frame with request 0 before any
+call. From then on the engine sends a `credit` frame, with the call's request and the
+stream's param, each time a handler takes one chunk of an input stream. The launcher keeps
+at most identity's `ipc_default_max_frame` bytes of each input stream's chunks
+unacknowledged, and may always send one chunk when none is unacknowledged. A credit with no
+unacknowledged chunk, or for a call that has ended, is dropped. In its own memory a launcher keeps
+only the chunk of each input stream it is reading and sending, and no copy of a sent chunk. An engine that does not list the service receives no
+`credit` frame and is not paced. A stream waiting for credit ends with its call's
+deadline, cancel or reply.
+
+## [KIT-EI7] An engine that stops reading
+
+A launcher MUST treat an engine of binding `oa-engine` or `oa-ipc` as stuck when a frame
+or request it is writing to the engine moves no byte for identity's `ipc_io_idle_ms`. It
+then logs the package, model, PID and the write that stalled, closes the channel, stops
+the process by its PID, and answers every open call on that engine `unavailable` with
+detail `engine:not_reading`. The model counts as unloaded and loads again at its next call.
+No call is repeated. Output silence is never a sign of a stuck engine. A call that runs
+past its cancel by more than `ipc_io_idle_ms` is logged and keeps running. An engine keeps reading its
+channel while it computes: a call's handler never blocks the engine's reader.
 
 ## Reviewed engine bindings
 
@@ -1153,7 +1189,8 @@ that form.
 Any other field or part, a repeated or transfer-encoded part, and a body
 that does not parse end the request `invalid` with reason
 `request:engine-form`. It reads a body only while it holds its request slot,
-bounded by two input images of `Config.MaxImageBytes` and the text fields.
+bounded by the caller's share of the request table, which its input images
+fit together, and the text fields.
 It serves no model that resolves to a Lemonade collection: an Omni
 collection's tool calls send `generate_image` and `edit_image` to
 `sd-server` past these checks.
@@ -1268,7 +1305,7 @@ conditions of the whisper.cpp v1.8.4 security review
 (`research/security-reviews/whisper.cpp-v1.8.4-win.md`) that concern its
 options, its environment, the request and the answer. The shared provider
 kit `go/whispercpp` holds them once, with the WAV reader and
-writer of `go/wavfile`; the Lemonade provider uses them, and a
+writer of inference's `go/wavfile`; the Lemonade provider uses them, and a
 provider may refuse more on top.
 
 **[INF-WC1] Options.** `whisper-server`'s command line is exactly
@@ -1286,9 +1323,11 @@ and `--ov-e-device` (review condition 3).
 `audio/wav`, is the provider's own WAV of the caller's samples: the input
 must be RIFF/WAVE with format tag 1, 16-bit, one or two channels at
 8000..48000 Hz, a RIFF size equal to its length minus 8, one fmt chunk and
-one data chunk of whole sample frames, at most 16 MiB; the provider writes
-its own 44-byte header and the samples, so the bytes begin `RIFF` and a size
-below 2^24. Every other input format is `unsupported_feature` with reason
+one data chunk of whole sample frames; the provider writes its own 44-byte
+header and the samples, at most 16 MiB, so the bytes begin `RIFF` and a size
+below 2^24. A longer recording ends the request `invalid` with reason
+`content:too-large`, and one log line names the engine, the limit and the
+minutes of this recording's format that fit. Every other input format is `unsupported_feature` with reason
 `format:<media type>`, and malformed WAV ends the request `invalid` with
 reason `audio:wav`. `language` is `auto` or
 the primary subtag of the request's language in whisper's table, `prompt`

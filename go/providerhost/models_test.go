@@ -79,3 +79,60 @@ func TestModelListLeavesOutAnUnlistableName(t *testing.T) {
 	}
 	models.EncodeModelList(&list)
 }
+
+// A parked Observe has no wait end: it is still open after a timed Observe
+// of the same list ended on the server's clock, and it answers changed on
+// ModelsChanged.
+func TestParkedModelsObserveHasNoWaitEnd(t *testing.T) {
+	var mu sync.Mutex
+	names := []string{"a"}
+	host, err := router.NewImageEngine("pictures", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.ReportInventory(func(context.Context) ([]string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(names), nil
+	})
+	list := newModelList(host, host.HostProfiles())
+	clock := make(chan time.Time)
+	timers := make(chan time.Duration, 4)
+	list.after = func(d time.Duration) (<-chan time.Time, func()) {
+		timers <- d
+		return clock, func() {}
+	}
+	h := &Host{models: list}
+	first, _ := list.forCall(t.Context()).List("", 16)
+	parked := make(chan models.ModelListObservation, 1)
+	go func() {
+		o, _ := list.forParkedCall(t.Context()).Observe(first.Version, 30000)
+		parked <- o
+	}()
+	timed := make(chan models.ModelListObservation, 1)
+	go func() {
+		o, _ := list.forCall(t.Context()).Observe(first.Version, 30000)
+		timed <- o
+	}()
+	if d := <-timers; d != 30*time.Second {
+		t.Fatalf("timed wait end %v", d)
+	}
+	close(clock)
+	if o := <-timed; o.Outcome != models.ModelListObservationOutcomeUnchanged {
+		t.Fatalf("timed Observe = %+v", o)
+	}
+	select {
+	case o := <-parked:
+		t.Fatalf("parked Observe ended at the wait end: %+v", o)
+	case d := <-timers:
+		t.Fatalf("parked Observe set a wait end %v", d)
+	default:
+	}
+	mu.Lock()
+	names = append(names, "b")
+	mu.Unlock()
+	h.ModelsChanged()
+	if o := <-parked; o.Outcome != models.ModelListObservationOutcomeChanged || o.Version == first.Version {
+		t.Fatalf("parked Observe = %+v", o)
+	}
+}

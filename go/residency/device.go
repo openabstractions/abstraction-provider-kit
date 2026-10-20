@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
+	storagefiles "github.com/openabstractions/abstraction-storage/go/modelfiles"
 )
 
 // Section access rights (winnt.h) a lent weights mapping carries: map for
@@ -78,11 +80,14 @@ type deviceAlloc struct {
 // (KIT-MR11). It is freed once it is given up and its last loan has ended:
 // the allocations, the file and the card lease.
 type deviceForm struct {
-	part   Part
-	file   *heldFile
-	dev    Device
-	allocs []*deviceAlloc
-	chunks [][sha256.Size]byte
+	// writeRecord writes a proof's span record without making the proof
+	// wait for it; nil writes once.
+	writeRecord func(*storagefiles.SpanRecords, storagefiles.SpanRecord)
+	part        Part
+	file        *heldFile
+	dev         Device
+	allocs      []*deviceAlloc
+	chunks      [][sha256.Size]byte
 	// times is the fill's own account of where its time went.
 	times fillTimes
 	// binding is the held file's identity, "" when it could not be read; a
@@ -91,9 +96,12 @@ type deviceForm struct {
 	// buffers, when set, takes the memory for a fill's read buffers: it
 	// answers how many of streams buffers of piece bytes it holds, a
 	// channel closed when that memory is taken back, and the release.
-	// allowed is how many of the fill's streams may take another lane.
+	// allowed is how many of the fill's streams may take another lane;
+	// depth how many buffers each stream keeps, one being read while
+	// another is uploaded and hashed.
 	buffers func(streams int, piece int64) (int, <-chan struct{}, func())
 	allowed atomic.Int64
+	depth   atomic.Int64
 	// allocate, when set, makes one allocation; the fill calls it for each
 	// part in order and reads into each part as soon as its own allocation
 	// is made. Without it every allocation is made before the fill.
@@ -107,6 +115,29 @@ type deviceForm struct {
 	// disproved is set when the proof behind the load found other bytes,
 	// before its borrowers are asked to yield.
 	disproved atomic.Bool
+	// trusted is set when OA's span record holds the file's journaled
+	// binding: the file was proven once on this computer, and a loan made
+	// before the fill ends reads p when the fill ends with every span
+	// matching the record.
+	trusted atomic.Bool
+	// record is the form's span record, read once per fill (spanRecord).
+	record *spanRead
+	// mismatched is set when a span the fill read differs from the record;
+	// the proof behind the load then hashes the whole object.
+	mismatched atomic.Bool
+	// unsettled is set when the proof stopped without a verdict: on
+	// battery, or for a read error. Its loans read u.
+	unsettled atomic.Bool
+	// urgent reports whether a loan waits for the form's proof; the proof
+	// runs at normal priority while one does. nil is never.
+	urgent func() bool
+	// logf is the lender's log.
+	logf func(format string, args ...any)
+	// settled closes once no proof of the form runs or will run: at a fill
+	// that proved every byte, when the proof behind the load ends, or when
+	// the form is freed.
+	settled    chan struct{}
+	settleOnce sync.Once
 	// lease is the card lease counting the allocations, "" for none; lost
 	// closes when the resource service ends it.
 	lease   string
@@ -134,7 +165,8 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 	if err != nil {
 		return nil, err
 	}
-	d := &deviceForm{part: p, file: file}
+	d := &deviceForm{part: p, file: file, logf: l.logf, settled: make(chan struct{}), writeRecord: l.writeRecord}
+	d.urgent = func() bool { return l.awaited(d) }
 	var journal error
 	if d.binding, journal, err = file.binding(); err != nil {
 		l.logf("residency: %s's file identity could not be read, so it is proven behind every load: %v", model, err)
@@ -208,12 +240,24 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 		return l.fillBuffers(ctx, model, streams, piece)
 	}
 	leased := time.Now()
-	if early && l.lendsEarly(p, d.binding) {
+	if _, _, bound := d.spanRecord(l.opts.Records).spans(); bound && modelfiles.BindingJournaled(d.binding) {
+		d.trusted.Store(true)
+	}
+	// A load that is not lent while it fills says why, once per fill.
+	switch why := l.notEarly(d); {
+	case !early:
+		l.logf("residency: %s is lent once its fill ends: the engine takes no promise parts", model)
+	case why != "":
+		l.logf("residency: %s is lent once its fill ends: %s", model, why)
+	default:
 		d.promise = newPromiseFill(len(d.allocs))
 		return l.fillEarly(ctx, model, d, l.fillLogged(model, d, began, tabled, opened, leased))
 	}
 	chunks, behind, err := fillAllocations(ctx, d, d.file, l.opts.Records)
 	filled := time.Now()
+	// The fill's read buffers go back to the system beside the loan, so
+	// nothing of them stays with the holding.
+	go debug.FreeOSMemory()
 	ms := func(a, b time.Time) int64 { return b.Sub(a).Milliseconds() }
 	defer func() {
 		l.logf("residency: the device form of %s: file and tensor table %d ms, device %d ms, card lease %d ms, allocation and fill %d ms (%s), export %d ms",
@@ -238,15 +282,37 @@ func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget in
 	d.proven.Store(behind == nil)
 	if behind != nil {
 		l.behind.Go(func() { l.proveBehind(model, d, behind) })
+	} else {
+		d.settle()
 	}
 	return d, nil
 }
 
-// proveBehind runs an unrecorded object's proof behind its load. Bytes that
-// are not the object's digest give up the holding that lends them, with
-// one log line; a proof the holding's end cut short proves nothing.
+// proveBehind runs an object's proof behind its load and gives its loans
+// the outcome. Bytes on disk that are not the object's digest give up the
+// holding and mark the file damaged; a copy in memory that differs from a
+// good file gives up the holding alone; a proof that stops without a
+// verdict, on battery or for a read error, releases the loans unproven and
+// the holding keeps serving. The loans of a proven form read p.
 func (l *Lender) proveBehind(model string, d *deviceForm, prove func(context.Context) error) {
-	err := prove(l.ctx)
+	// The loans read their release byte after the test hook hears the end.
+	defer l.releaseLoans()
+	defer d.settle()
+	if l.beforeProof != nil {
+		l.beforeProof(model)
+	}
+	var err error
+	// The lanes that read a span other than their record get their ready
+	// byte only when the whole object proved its digest: the record was
+	// wrong. Every other end closes their ready pipes with no byte.
+	defer func() { d.settleHeld(err == nil) }()
+	// A form whose fill already met a span other than its record is
+	// judged on battery too, in background mode.
+	if battery, berr := l.onBattery(); berr == nil && battery && !d.mismatched.Load() {
+		err = errOnBattery
+	} else {
+		err = prove(l.ctx)
+	}
 	if l.proved != nil {
 		defer l.proved(model, err)
 	}
@@ -256,9 +322,47 @@ func (l *Lender) proveBehind(model string, d *deviceForm, prove func(context.Con
 		l.logf("residency: %s's weights are proven and recorded", model)
 	case errors.Is(err, modelfiles.ErrDigest):
 		l.disprove(model, d, err)
+		return
+	case errors.Is(err, errHoldingDiffers):
+		l.holdingDiffers(model, d, err)
+		return
+	case errors.Is(err, errOnBattery):
+		d.unsettled.Store(true)
+		l.logf("residency: the proof of %s waits for mains power; its answers end unproven, and the next fill proves it", model)
+	case errors.Is(err, errProofRead):
+		d.unsettled.Store(true)
+		l.logf("residency: the proof of %s (%s) stopped: %v; its answers end unproven, the holding keeps serving, and the next load proves it", model, d.part.Extent.Path, err)
 	default:
+		d.unsettled.Store(true)
 		l.logf("residency: the proof of %s behind its load stopped: %v", model, err)
 	}
+}
+
+// errOnBattery is a proof deferred because the machine runs from its
+// battery.
+var errOnBattery = errors.New("residency: the machine runs from its battery")
+
+// onBattery reads the power source; no reading is mains.
+func (l *Lender) onBattery() (bool, error) {
+	if l.opts.OnBattery == nil {
+		return false, nil
+	}
+	return l.opts.OnBattery()
+}
+
+// holdingDiffers gives up the holding whose copy in memory differs from its
+// file, which matched its digest: its loans end as damaged, and the next
+// load fills again from the file. The file is not marked, and nothing is
+// fetched.
+func (l *Lender) holdingDiffers(model string, d *deviceForm, err error) {
+	d.disproved.Store(true)
+	h := l.placedWith(model, d)
+	l.logf("residency: %s's copy in memory is damaged and leaves memory; its file is good: %v", model, err)
+	if h != nil {
+		l.evict(h, "its copy in memory is damaged")
+	}
+	l.yieldDamaged(model, d.lease)
+	l.endDamaged(d)
 }
 
 // disprove gives up the holding whose form d holds bytes other than its
@@ -341,9 +445,19 @@ func (d *deviceForm) give() {
 	}
 }
 
+// settle closes d.settled once; a form made without it has nothing to tell.
+func (d *deviceForm) settle() {
+	if d.settled != nil {
+		d.settleOnce.Do(func() { close(d.settled) })
+	}
+}
+
 // free frees every allocation, closes the held file and ends the card lease.
 func (d *deviceForm) free() {
+	defer d.settle()
 	d.stopFill()
+	// A form released while its held lanes wait closes their ready pipes.
+	d.settleHeld(false)
 	for _, a := range d.allocs {
 		if a.alloc != nil {
 			//unchecked: an allocation a timed-out copy may touch stays until its device closes

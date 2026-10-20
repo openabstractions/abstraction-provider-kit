@@ -7,3 +7,8 @@ package gpufamily
 func DisplayAdapters() ([]string, error) {
 	return nil, nil
 }
+
+// AdapterDrivers reports no adapters.
+func AdapterDrivers() ([]string, error) {
+	return nil, nil
+}

@@ -32,6 +32,12 @@ func lendRefuse(outcome lend2.LendOutcome, detail string) lend2.LendResult {
 // own label for the process it hands them to. object is a model manifest id;
 // any other object reads not_permitted.
 func (l *Lender) Lend(ctx context.Context, c Caller, store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string) lend2.LendResult {
+	return l.LendWith(ctx, c, store, object, program, accepts, devices, resourceLease, false)
+}
+
+// LendWith is Lend with its give_up_after argument: true marks
+// the loan as wanting no holding after it.
+func (l *Lender) LendWith(ctx context.Context, c Caller, store, object, program string, accepts []lend2.Delivery, devices []lend2.DeviceHandle, resourceLease string, giveUpAfter bool) lend2.LendResult {
 	switch {
 	case len(store) > 128 || !validLaunch(store) && store != "":
 		return lendRefuse(lend2.LendOutcomeInvalid, "store is at most 128 characters with no control character")
@@ -75,7 +81,7 @@ func (l *Lender) Lend(ctx context.Context, c Caller, store, object, program stri
 			}
 		}
 	}
-	r := l.borrow(ctx, c, object, program, old, oldDevices, resourceLease, slices.Contains(accepts, lend2.DeliveryPromise))
+	r := l.borrow(ctx, c, object, program, old, oldDevices, resourceLease, slices.Contains(accepts, lend2.DeliveryPromise), giveUpAfter)
 	result := lend2.LendResult{Outcome: lendOutcome(r.Outcome), Detail: r.Detail, Refusal: r.Refusal}
 	if r.Loan != nil {
 		meta := lendMeta{store: store, program: program}

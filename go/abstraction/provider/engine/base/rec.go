@@ -307,6 +307,8 @@ const FrameReserve int32 = 4096
 
 const RegionAlignment int32 = 65536
 
+const FlowService = "abstraction.provider/engine-flow@1"
+
 type DoneReason int32
 
 const (
@@ -384,6 +386,7 @@ const (
 	FrameKindEvent  FrameKind = 6
 	FrameKindReply  FrameKind = 7
 	FrameKindFault  FrameKind = 8
+	FrameKindCredit FrameKind = 9
 )
 
 // String returns v's member name, or its number when v names no member.
@@ -405,6 +408,8 @@ func (v FrameKind) String() string {
 		return "reply"
 	case FrameKindFault:
 		return "fault"
+	case FrameKindCredit:
+		return "credit"
 	}
 	return strconv.Itoa(int(v))
 }
@@ -412,7 +417,7 @@ func (v FrameKind) String() string {
 // Known reports whether v names a member.
 func (v FrameKind) Known() bool {
 	switch v {
-	case FrameKindReady, FrameKindCall, FrameKindChunk, FrameKindEnd, FrameKindCancel, FrameKindEvent, FrameKindReply, FrameKindFault:
+	case FrameKindReady, FrameKindCall, FrameKindChunk, FrameKindEnd, FrameKindCancel, FrameKindEvent, FrameKindReply, FrameKindFault, FrameKindCredit:
 		return true
 	}
 	return false
@@ -1659,7 +1664,9 @@ func (v *ServiceState) decodeCompact(r *compactReader, depth int) error {
 // event carries one events record's encoding. reply ends a call: bytes is the
 // result record's encoding, or done says how a call without a result of its own
 // ended or why any call did not finish. fault carries a failure beneath every
-// request.
+// request. credit, from the engine, says its handler took the oldest
+// unacknowledged chunk of input stream param of call request; the launcher's
+// credit with request 0 turns credits on (KIT-EI6).
 type Frame struct {
 	Kind     FrameKind
 	Request  int64
@@ -1972,11 +1979,14 @@ type Base interface {
 
 // Channel is the launcher's end of an engine channel (the provider kit's
 // enginechannel.Channel). Call runs one call of service's method: args are
-// each parameter's values by id, records each record stream's records, in
-// and out the byte streams, and event receives each events record. It
-// answers the result record's encoding.
+// each parameter's values by id, records each record input stream's source,
+// which answers one record's encoding per call and io.EOF at the end, in
+// each byte input stream, out the output streams, and event receives each
+// events record. Each
+// chunk frame of an output stream is one Write, so a record stream's writer
+// receives one record per Write. It answers the result record's encoding.
 type Channel interface {
-	Call(ctx context.Context, service, method string, args, records map[int32][][]byte, in map[int32]io.Reader, out map[int32]io.Writer, event func([]byte) error) ([]byte, error)
+	Call(ctx context.Context, service, method string, args map[int32][][]byte, records map[int32]func() ([]byte, error), in map[int32]io.Reader, out map[int32]io.Writer, event func([]byte) error) ([]byte, error)
 }
 
 // BaseClient calls the abstraction.provider/engine@1 handlers of a running engine over its channel.
@@ -1986,7 +1996,7 @@ type BaseClient struct {
 
 // Load calls abstraction.provider/engine@1's load handler.
 func (c BaseClient) Load(ctx context.Context, request *Load, model int64) (*Loaded, error) {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{request.AppendCompact(nil)}
 	args[2] = [][]byte{strconv.AppendInt(nil, int64(model), 10)}
@@ -2004,7 +2014,7 @@ func (c BaseClient) Load(ctx context.Context, request *Load, model int64) (*Load
 
 // Unload calls abstraction.provider/engine@1's unload handler.
 func (c BaseClient) Unload(ctx context.Context, model string) error {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{[]byte(model)}
 	var event func([]byte) error
@@ -2014,7 +2024,7 @@ func (c BaseClient) Unload(ctx context.Context, model string) error {
 
 // LoadAdapter calls abstraction.provider/engine@1's load_adapter handler.
 func (c BaseClient) LoadAdapter(ctx context.Context, request *LoadAdapter, adapter int64) (*AdapterLoaded, error) {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{request.AppendCompact(nil)}
 	args[2] = [][]byte{strconv.AppendInt(nil, int64(adapter), 10)}
@@ -2032,7 +2042,7 @@ func (c BaseClient) LoadAdapter(ctx context.Context, request *LoadAdapter, adapt
 
 // UnloadAdapter calls abstraction.provider/engine@1's unload_adapter handler.
 func (c BaseClient) UnloadAdapter(ctx context.Context, model string, adapter string) error {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	args[1] = [][]byte{[]byte(model)}
 	args[2] = [][]byte{[]byte(adapter)}
@@ -2043,7 +2053,7 @@ func (c BaseClient) UnloadAdapter(ctx context.Context, model string, adapter str
 
 // Memory calls abstraction.provider/engine@1's memory handler.
 func (c BaseClient) Memory(ctx context.Context) (*MemoryUse, error) {
-	args, records := map[int32][][]byte{}, map[int32][][]byte{}
+	args, records := map[int32][][]byte{}, map[int32]func() ([]byte, error){}
 	in, out := map[int32]io.Reader{}, map[int32]io.Writer{}
 	var event func([]byte) error
 	data, err := c.Channel.Call(ctx, "abstraction.provider/engine@1", "memory", args, records, in, out, event)

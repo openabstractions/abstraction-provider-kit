@@ -1,22 +1,22 @@
-//go:build windows
-
 package engineproc
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/openabstractions/abstraction-facade/go/supervision"
 )
 
-// Start starts spec's program in a Windows job with kill-on-close, assigned
-// atomically before its code runs (KIT-P1). The engine's stdin and protocol
+// Start starts spec's program under supervision: on Windows in a
+// job with kill-on-close, assigned atomically before its code runs; on
+// Linux and macOS in a process group whose keeper ends it when the
+// provider ends. The engine's stdin and protocol
 // stdout, when spec names them, are the child's ends of two pipes; the
 // provider keeps the other ends. Once the tree has ended, its exit record
 // goes to the engine's log and to spec.Exited before Exited closes
@@ -25,12 +25,6 @@ import (
 func Start(spec Spec) (*Process, error) {
 	if len(spec.Env) == 0 {
 		return nil, ErrEnvironment
-	}
-	if len(spec.Files) != 0 {
-		return nil, errors.New("engineproc: Windows passes handles through Inherit, not descriptors")
-	}
-	if spec.DenyNetwork && spec.Container == "" {
-		return nil, fmt.Errorf("%w: on Windows the engine's AppContainer is its network deny; the start names none", ErrNetworkDeny)
 	}
 	if spec.Log != nil {
 		return startLogged(spec)
@@ -65,7 +59,7 @@ func Start(spec Spec) (*Process, error) {
 	child, err := supervision.Start(context.Background(), supervision.Options{
 		Executable: spec.Program, Args: spec.Args, Env: spec.Env, Stdin: spec.Stdin, Stdout: stdout, Stderr: stream, Dir: dir,
 		ForceTimeout: StopWithin, ProcessMemoryLimit: spec.MemoryLimit, Container: spec.Container,
-		Inherit: spec.Inherit,
+		Inherit: spec.Inherit, DenyNetwork: spec.DenyNetwork,
 	})
 	if reader != nil {
 		_ = stream.Close()
@@ -76,7 +70,7 @@ func Start(spec Spec) (*Process, error) {
 		}
 		return nil, err
 	}
-	p := &Process{id: child.PID(), exited: make(chan struct{}), contains: child.Contains, lend: child.LendTo, denied: spec.Container != ""}
+	p := &Process{id: child.PID(), exited: make(chan struct{}), contains: child.Contains, lend: child.LendTo, denied: spec.Container != "" || spec.DenyNetwork}
 	go func() {
 		_, waitErr := child.Wait()
 		finishWindowsWait(p, spec, waitErr, child.Exit, func(exit supervision.Exit) {
@@ -91,7 +85,7 @@ func Start(spec Spec) (*Process, error) {
 				}
 			case <-time.After(exitLineWait):
 			}
-			reportExit(spec, Exit{Engine: spec.Engine, Model: spec.Model, PID: p.id, Exit: exit}, log)
+			reportExit(spec, Exit{Engine: spec.Engine, Model: spec.Model, PID: p.id, Exit: exit, Signal: signalWords(exit)}, log)
 		})
 		if reader != nil {
 			_ = reader.Close()
@@ -120,14 +114,14 @@ func startLogged(spec Spec) (*Process, error) {
 	child, err := supervision.Start(context.Background(), supervision.Options{
 		Executable: spec.Program, Args: spec.Args, Env: spec.Env, Stdin: spec.Stdin, Stdout: stdout, Stderr: streams.stderr, Dir: dir,
 		ForceTimeout: StopWithin, ProcessMemoryLimit: spec.MemoryLimit, Container: spec.Container,
-		Inherit: spec.Inherit,
+		Inherit: spec.Inherit, DenyNetwork: spec.DenyNetwork,
 	})
 	streams.closeChild()
 	if err != nil {
 		streams.closeRead()
 		return nil, err
 	}
-	p := &Process{id: child.PID(), exited: make(chan struct{}), contains: child.Contains, lend: child.LendTo, denied: spec.Container != ""}
+	p := &Process{id: child.PID(), exited: make(chan struct{}), contains: child.Contains, lend: child.LendTo, denied: spec.Container != "" || spec.DenyNetwork}
 	drained := streams.drain(spec.Log, p.id, spec.Output)
 	go func() {
 		_, waitErr := child.Wait()
@@ -139,11 +133,20 @@ func startLogged(spec Spec) (*Process, error) {
 			case <-drained:
 			case <-time.After(exitLineWait):
 			}
-			reportExit(spec, Exit{Engine: spec.Engine, Model: spec.Model, PID: p.id, Exit: exit, Output: spec.Log.Tail()}, nil)
+			reportExit(spec, Exit{Engine: spec.Engine, Model: spec.Model, PID: p.id, Exit: exit, Signal: signalWords(exit), Output: spec.Log.Tail()}, nil)
 		})
 	}()
 	p.stopOwned = stopChild(p, child.Stop, spec)
 	return p, nil
+}
+
+// signalWords names the signal that ended the engine in the system's words,
+// such as "killed" or "segmentation fault"; empty for an exit by code.
+func signalWords(exit supervision.Exit) string {
+	if exit.Signal == "" || exit.Code <= 128 {
+		return ""
+	}
+	return syscall.Signal(exit.Code - 128).String()
 }
 
 // The supervisor can record the root's exit even when it could not confirm

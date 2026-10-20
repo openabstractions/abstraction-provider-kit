@@ -672,3 +672,47 @@ func TestRemoveMachineRecordsDeletesAFolderAnotherAccountOwns(t *testing.T) {
 		t.Fatalf("the machine sandbox folder: %v", err)
 	}
 }
+
+// TestAKeptCapabilityStaysOnlyOnTheRootsThatHoldIt: a capability the record
+// lists, whose app's declaration did not read, keeps its entry on the one
+// root that holds it, gains none on the other root and stays in the record.
+// The report names where it is present after the grant.
+func TestAKeptCapabilityStaysOnlyOnTheRootsThatHoldIt(t *testing.T) {
+	m := newMachineRig(t)
+	declared, err := supervision.AppCapabilitySID("kit-test-declared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread, err := supervision.AppCapabilitySID("kit-test-unread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grantRootEntry(m.roots[0], unread); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRootRecord(m.machine, []string{unread}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _, err := GrantRootAttributesKeeping([]string{declared}, []string{unread})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.present(t, unread); !slices.Equal(got, []bool{true, false}) {
+		t.Fatalf("the kept entry after the grant: %v, want only on the first root", got)
+	}
+	if got := m.present(t, declared); !slices.Equal(got, []bool{true, true}) {
+		t.Fatalf("the declared entry after the grant: %v", got)
+	}
+	if got := m.record(t); !slices.Contains(got, unread) || !slices.Contains(got, declared) {
+		t.Fatalf("record %v", got)
+	}
+	var reported []RootEntry
+	for _, e := range entries {
+		if e.SID == unread {
+			reported = append(reported, e)
+		}
+	}
+	if !slices.Equal(reported, []RootEntry{{Path: m.roots[0], SID: unread, Present: true}}) {
+		t.Fatalf("the kept capability's report: %+v", reported)
+	}
+}

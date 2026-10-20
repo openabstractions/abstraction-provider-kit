@@ -3,18 +3,15 @@ package enginechannel
 import (
 	"errors"
 	"io"
-	"os"
 	"sync"
 )
 
 // A Handoff is a channel made for one engine's start. Pass Environment to
-// the start's environment, and Inherit (Windows) or Files (elsewhere) to its
-// handles; call Handed once the start returns, whether or not it succeeded.
+// the start's environment, and Inherit to its handles or descriptors; call Handed once the start returns, whether or not it succeeded.
 type Handoff struct {
 	conn    io.ReadWriteCloser
 	env     string
 	inherit []uintptr
-	files   []*os.File
 	once    sync.Once
 	engine  func() error
 }
@@ -22,12 +19,10 @@ type Handoff struct {
 // Environment is what the engine's environment adds: ABSTRACTION_ENGINE.
 func (h *Handoff) Environment() []string { return []string{variable + "=" + prefix + h.env} }
 
-// Inherit is the Windows handle the engine's start passes in its handle list.
+// Inherit is what the engine's start passes at the same value: the
+// Windows handle, or on Linux and macOS the two descriptors Environment
+// names.
 func (h *Handoff) Inherit() []uintptr { return h.inherit }
-
-// Files are the descriptors the engine's start passes as 3 and 4 outside
-// Windows.
-func (h *Handoff) Files() []*os.File { return h.files }
 
 // Handed closes this process's copy of the engine's end. It is idempotent.
 func (h *Handoff) Handed() error {

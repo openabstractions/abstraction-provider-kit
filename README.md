@@ -82,7 +82,9 @@ outside every guest-granted tree and removes its grants after confirmed exit.
 
 `providerhost` supplies the standard native engine provider. `enginelaunch`,
 `enginehttp`, `devicelost`, `llamacpp`, `sdcpp`, `whispercpp`, `kokoro`,
-`videoenc`, `rgbpng` and `wavfile` contain shared engine adapters and policy.
+`videoenc` and `rgbpng` contain shared engine adapters and policy. `wavfile`
+forwards to inference's `wavfile`, the WAV reader and writer inference and the
+speech providers share.
 `modelfiles`, `modelpack` and the optional `npudecode` library contain model-byte
 execution. The standalone `cmd/modelpack` operator owns packing, inspection,
 verification, restoration and rate measurement. The runtime and Panel link no

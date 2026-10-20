@@ -38,6 +38,11 @@ func TestTheEndedPipeTellsTheCallerWhyItsLoanEnded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reading the ended pipe: %v", err)
 		}
+		// A loan lent before its proof ended may read its release byte
+		// before its cause.
+		if len(b) > 1 && (b[0] == 'p' || b[0] == 'u') {
+			b = b[1:]
+		}
 		return string(b)
 	}
 	t.Run("damaged", func(t *testing.T) {
