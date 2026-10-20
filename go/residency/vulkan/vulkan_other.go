@@ -34,6 +34,7 @@ func (*Device) Fill(*Allocation, io.ReaderAt, int64, io.Writer) ([sha256.Size]by
 func (*Device) FillRange(*Allocation, int64, int64, io.ReaderAt, int64, io.Writer) ([sha256.Size]byte, error) {
 	return [sha256.Size]byte{}, errors.ErrUnsupported
 }
-func (*Allocation) Size() int64              { return 0 }
-func (*Allocation) Export() (uintptr, error) { return 0, errors.ErrUnsupported }
-func (*Allocation) Free() error              { return nil }
+func (*Device) Upload(*Allocation, int64, []byte) error { return errors.ErrUnsupported }
+func (*Allocation) Size() int64                         { return 0 }
+func (*Allocation) Export() (uintptr, error)            { return 0, errors.ErrUnsupported }
+func (*Allocation) Free() error                         { return nil }

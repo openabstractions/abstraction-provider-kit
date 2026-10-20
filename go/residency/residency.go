@@ -36,9 +36,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	identity "github.com/openabstractions/abstraction-identity"
@@ -153,8 +155,9 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Disproved receives a part read from its extent whose bytes are not
 	// its digest (modelfiles.ErrDigest): the resolver published a digest
-	// the file no longer holds. The fill has failed and nothing is lent.
-	// nil does nothing.
+	// the file no longer holds. A memory fill has failed and lent nothing;
+	// a device form proven behind its load has been given up and its
+	// borrowers asked to yield. nil does nothing.
 	Disproved func(model string, part Part)
 }
 
@@ -166,6 +169,13 @@ type Lender struct {
 	// filling runs one part's fill at a time, so a fill reads at the disk's
 	// rate and two models never fill at once.
 	filling sync.Mutex
+	// behind counts the proofs running behind loads; Close waits for them.
+	behind sync.WaitGroup
+	// journalLogged is set once a file's change journal failed to read and
+	// the log said why.
+	journalLogged atomic.Bool
+	// proved, when set (tests), hears each proof behind a load end.
+	proved func(model string, err error)
 
 	// devMu guards dev, the open device of Options.Card.
 	devMu sync.Mutex
@@ -182,6 +192,101 @@ type Lender struct {
 	contList []string
 	filled   int
 	closed   bool
+	// damaged are the files a proof found other bytes in, each with its
+	// binding then: no holding of any model fills from or lends one until
+	// it reads another binding, as a file fetched again does.
+	damaged []damagedFile
+}
+
+// partDamaged reports that p's file is marked damaged: here, or in OA's
+// catalogue by any lender.
+func (l *Lender) partDamaged(p Part) bool {
+	if l.fileDamaged(p.Extent.Path) {
+		return true
+	}
+	packages := l.opts.Packages
+	return packages != nil && packages.Catalogue().PlainDamaged(p.Digest, p.Extent.Path)
+}
+
+// damagedFile is a file a proof found other bytes in.
+type damagedFile struct{ path, binding string }
+
+// markDamaged records the file at path as damaged and gives up every
+// holding with a part in it, under whichever model id, asking its
+// borrowers to yield.
+func (l *Lender) markDamaged(path, binding, why string) {
+	l.noteDamaged(path, binding)
+	l.mu.Lock()
+	var also []*holding
+	for _, h := range l.holdings {
+		if slices.ContainsFunc(h.parts, func(r *resident) bool { return sameFile(r.Extent.Path, path) }) {
+			also = append(also, h)
+		}
+	}
+	l.mu.Unlock()
+	for _, h := range also {
+		l.evict(h, why)
+		for _, r := range h.parts {
+			if r.device != nil {
+				l.yieldDamaged(h.model, r.device.lease)
+			}
+		}
+	}
+}
+
+// noteDamaged records path, read with binding, as damaged, once: no fill
+// or loan begun after it reads from the file.
+func (l *Lender) noteDamaged(path, binding string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	d := damagedFile{path: path, binding: binding}
+	if !slices.Contains(l.damaged, d) {
+		l.damaged = append(l.damaged, d)
+	}
+}
+
+// fileDamaged reports that path is a file markDamaged recorded and that it
+// still reads the binding it had then. A file read anew (another binding)
+// leaves the record.
+func (l *Lender) fileDamaged(path string) bool {
+	l.mu.Lock()
+	damaged := slices.Clone(l.damaged)
+	l.mu.Unlock()
+	for _, d := range damaged {
+		if !sameFile(d.path, path) {
+			continue
+		}
+		if now := bindingOf(path); now != "" && d.binding != "" && now != d.binding {
+			l.mu.Lock()
+			l.damaged = slices.DeleteFunc(l.damaged, func(e damagedFile) bool { return e == d })
+			l.mu.Unlock()
+			l.logf("residency: a file marked damaged reads anew and is lent from again")
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// sameFile reports that a and b name one file; a path that cannot be
+// compared names none of the other's.
+func sameFile(a, b string) bool {
+	same, err := identity.SameFile(a, b)
+	return err == nil && same
+}
+
+// bindingOf is the binding of the file at path, "" when it does not read.
+func bindingOf(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, err := modelfiles.FileBinding(f.Fd())
+	if err != nil {
+		return ""
+	}
+	return b
 }
 
 // holding is one resident model.
@@ -192,7 +297,13 @@ type holding struct {
 	device bool
 	ready  chan struct{}
 	err    error
-	parts  []*resident
+	// fill is the fill's context: it ends when the lender closes, or when
+	// every borrow that waited for the fill has given up waiting (waiters
+	// counts them, under the lender's mu), so no fill runs for nobody.
+	fill    context.Context
+	abandon context.CancelFunc
+	waiters int
+	parts   []*resident
 	// leases is the memory lease counting the model's sections.
 	leases []holdingLease
 	stop   chan struct{}
@@ -315,6 +426,12 @@ func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, acc
 			return refuse(loan.BorrowOutcomeUnknownModel, "no store holds this model")
 		case errors.Is(err, errBusy):
 			return refuse(loan.BorrowOutcomeBusy, "the model is still being filled")
+		case errors.Is(err, errDamaged):
+			return refuse(loan.BorrowOutcomeUnavailable, "the model's file is damaged on disk; nothing is lent from it until it is fetched again")
+		case errors.Is(err, errGivenUp) && attempt < 2:
+			// A fill every earlier borrower stopped waiting for stopped
+			// before this borrow joined it.
+			continue
 		case err != nil:
 			return refuse(loan.BorrowOutcomeUnavailable, "the model could not be placed in memory")
 		}
@@ -330,6 +447,8 @@ func (l *Lender) Borrow(ctx context.Context, c Caller, model, launch string, acc
 			}
 		}
 		switch {
+		case errors.Is(err, errDamaged):
+			return refuse(loan.BorrowOutcomeUnavailable, "the model's file is damaged on disk; nothing is lent from it until it is fetched again")
 		case errors.Is(err, errBusy):
 			return refuse(loan.BorrowOutcomeBusy, "the model's device memory is being re-checked")
 		case errors.Is(err, errGivenUp) && attempt < 2:
@@ -391,7 +510,11 @@ func (l *Lender) checkBorrow(ctx context.Context, program string, h *holding) *l
 }
 
 var (
-	errBusy    = errors.New("residency: the holding is still being filled")
+	errBusy = errors.New("residency: the holding is still being filled")
+	// errDamaged: a part's file is marked damaged in OA's catalogue since
+	// a proof found other bytes in it, and nothing fills from it until the
+	// runtime has replaced it.
+	errDamaged = errors.New("residency: the model's file is marked damaged")
 	errGivenUp = errors.New("residency: the holding was given up")
 )
 
@@ -458,8 +581,9 @@ func validLaunch(s string) bool {
 }
 
 // holding answers model's ready holding, filling it once: a borrower that
-// arrives during the fill waits for it until ctx ends. device asks a new
-// holding for a device form.
+// arrives during the fill waits for it until ctx ends. A fill whose every
+// waiting borrower has stopped waiting stops too, and its holding is given
+// up (errGivenUp). device asks a new holding for a device form.
 func (l *Lender) holding(ctx context.Context, model string, device bool) (*holding, error) {
 	l.mu.Lock()
 	if l.closed {
@@ -469,16 +593,38 @@ func (l *Lender) holding(ctx context.Context, model string, device bool) (*holdi
 	h := l.holdings[model]
 	if h == nil {
 		h = &holding{model: model, device: device, ready: make(chan struct{}), stop: make(chan struct{})}
+		h.fill, h.abandon = context.WithCancel(l.ctx)
 		l.holdings[model] = h
 		go l.fillHolding(h)
 	}
+	h.waiters++
 	l.mu.Unlock()
 	select {
 	case <-h.ready:
+		l.mu.Lock()
+		h.waiters--
+		l.mu.Unlock()
+		return h, h.err
 	case <-ctx.Done():
+		// The fill stops under the lock, so a borrower that joins it later
+		// sees it stopped (errGivenUp) and starts a new one.
+		l.mu.Lock()
+		h.waiters--
+		stops := false
+		select {
+		case <-h.ready:
+		default:
+			stops = h.waiters == 0
+		}
+		if stops {
+			h.abandon()
+		}
+		l.mu.Unlock()
+		if stops {
+			l.logf("residency: the fill of %s stops: every borrow that waited for it has given up", model)
+		}
 		return nil, errBusy
 	}
-	return h, h.err
 }
 
 // fillHolding resolves h's model and fills its parts one at a time: the
@@ -487,9 +633,18 @@ func (l *Lender) holding(ctx context.Context, model string, device bool) (*holdi
 // fill leaves the map, so the next borrow tries again.
 func (l *Lender) fillHolding(h *holding) {
 	defer close(h.ready)
-	parts, err := l.opts.Resolver.Parts(l.ctx, h.model)
+	defer h.abandon()
+	parts, err := l.opts.Resolver.Parts(h.fill, h.model)
 	if err == nil && (len(parts) == 0 || len(parts) > maxParts) {
 		err = fmt.Errorf("residency: %s has %d parts; a loan carries 1 to %d", h.model, len(parts), maxParts)
+	}
+	if err == nil {
+		for _, p := range parts {
+			if l.partDamaged(p) {
+				err = fmt.Errorf("%w: %s %s", errDamaged, h.model, p.Role)
+				break
+			}
+		}
 	}
 	devIndex := -1
 	var form *deviceForm
@@ -499,9 +654,11 @@ func (l *Lender) fillHolding(h *holding) {
 				continue
 			}
 			l.filling.Lock()
-			d, derr := l.fillDevice(h.model, p, maxParts-len(parts))
+			d, derr := l.fillDevice(h.fill, h.model, p, maxParts-len(parts))
 			l.filling.Unlock()
-			if derr != nil {
+			if derr != nil && h.fill.Err() != nil {
+				err = fmt.Errorf("%w: its fill stopped: %v", errGivenUp, h.fill.Err())
+			} else if derr != nil {
 				l.logf("residency: %s's weights are lent from memory: %v", h.model, derr)
 			} else {
 				devIndex, form = i, d
@@ -537,12 +694,15 @@ func (l *Lender) fillHolding(h *holding) {
 			continue
 		}
 		var r *resident
-		if r, err = l.fillPart(h.model, p, mem); err == nil {
+		if r, err = l.fillPart(h.fill, h.model, p, mem); err == nil {
 			h.parts = append(h.parts, r)
 		}
 	}
 	if mem != nil {
 		mem.done()
+	}
+	if err != nil && h.fill.Err() != nil && !errors.Is(err, errGivenUp) {
+		err = fmt.Errorf("%w: its fill stopped: %v", errGivenUp, err)
 	}
 	if err != nil {
 		l.logf("residency: %s was not placed in memory: %v", h.model, err)
@@ -596,7 +756,7 @@ func validPart(p Part) error {
 
 // fillPart fills one section: from its admitted package when OA's model
 // store holds one, from its extent otherwise. mem counts it.
-func (l *Lender) fillPart(model string, p Part, mem *shared) (*resident, error) {
+func (l *Lender) fillPart(ctx context.Context, model string, p Part, mem *shared) (*resident, error) {
 	if err := validPart(p); err != nil {
 		return nil, fmt.Errorf("%s names %w", model, err)
 	}
@@ -630,9 +790,9 @@ func (l *Lender) fillPart(model string, p Part, mem *shared) (*resident, error) 
 	}
 	r, err := l.held(p, mem, func(release func()) (*modelfiles.Section, error) {
 		if l.opts.Records != nil {
-			return l.opts.Records.Fill(l.ctx, p.Extent, p.Digest, release)
+			return l.opts.Records.Fill(ctx, p.Extent, p.Digest, release)
 		}
-		return modelfiles.Fill(l.ctx, p.Extent, p.Digest, release)
+		return modelfiles.Fill(ctx, p.Extent, p.Digest, release)
 	})
 	if errors.Is(err, modelfiles.ErrDigest) && l.opts.Disproved != nil {
 		l.opts.Disproved(model, p)
@@ -710,6 +870,12 @@ func (l *Lender) evict(h *holding, why string) {
 // holding's lease groups. device lends a device form's device parts beside
 // its mapping.
 func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserved *pendingLoan, device bool) (loan.BorrowResult, error) {
+	// A file marked damaged after this holding filled lends nothing more.
+	for _, r := range h.parts {
+		if l.fileDamaged(r.Extent.Path) {
+			return loan.BorrowResult{}, fmt.Errorf("%w: %s %s", errDamaged, h.model, r.Role)
+		}
+	}
 	l.mu.Lock()
 	switch {
 	case h.gone:
@@ -755,6 +921,7 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 				return loan.BorrowResult{}, errGivenUp
 			}
 			forms = append(forms, r.device)
+			result.Proven = result.Proven && r.device.proven.Load()
 			parts, err := r.device.loanParts(c.Process, &values, device)
 			if err != nil {
 				undo()
@@ -807,6 +974,13 @@ func (l *Lender) lend(c Caller, h *holding, launch, resourceLease string, reserv
 	}()
 	l.logf("residency: loan %s of %s to %s", id, h.model, launch)
 	l.group(row, h)
+	// A proof that failed before this loan joined its groups asked the
+	// groups to yield without it: it is asked now.
+	for _, d := range forms {
+		if d.disproved.Load() {
+			l.yieldDamaged(h.model, d.lease)
+		}
+	}
 	return loan.BorrowResult{Outcome: loan.BorrowOutcomeLent, Loan: &result}, nil
 }
 
@@ -1119,6 +1293,8 @@ func (l *Lender) Close() {
 		<-h.ready
 		l.evict(h, "the lender closed")
 	}
+	// Every fill has ended, so no proof starts after this wait.
+	l.behind.Wait()
 	l.devMu.Lock()
 	dev := l.dev
 	l.dev = nil

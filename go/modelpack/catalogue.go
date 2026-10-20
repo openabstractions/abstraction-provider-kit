@@ -45,6 +45,14 @@ func (c *Catalogue) MarkDamaged(archive, object string) error {
 	return (*packs.Catalogue)(c).MarkDamaged(archive, object)
 }
 
+func (c *Catalogue) MarkPlainDamaged(path, object string, size int64) error {
+	return (*packs.Catalogue)(c).MarkPlainDamaged(path, object, size)
+}
+
+func (c *Catalogue) PlainDamaged(object, path string) bool {
+	return (*packs.Catalogue)(c).PlainDamaged(object, path)
+}
+
 func (c *Catalogue) Settle() ([]string, error) {
 	return (*packs.Catalogue)(c).Settle()
 }

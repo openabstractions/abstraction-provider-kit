@@ -19,3 +19,9 @@ func (r *SpanRecords) Lookup(digest string) (SpanRecord, bool) {
 func (r *SpanRecords) Put(record SpanRecord) error {
 	return (*models.SpanRecords)(r).Put(record)
 }
+
+func FileBinding(h uintptr) (string, error) { return models.FileBinding(h) }
+
+func BindingJournaled(b string) bool { return models.BindingJournaled(b) }
+
+func FileBindingJournal(h uintptr) (string, error, error) { return models.FileBindingJournal(h) }

@@ -24,3 +24,4 @@ func openHeldFile(modelfiles.Extent) (*heldFile, error) {
 func (*heldFile) Section() uintptr                  { return 0 }
 func (*heldFile) ReadAt([]byte, int64) (int, error) { return 0, errors.ErrUnsupported }
 func (*heldFile) Close()                            {}
+func (*heldFile) binding() (string, error, error)   { return "", nil, errors.ErrUnsupported }

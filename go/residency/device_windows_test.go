@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
 	res "github.com/openabstractions/abstraction-resource/go/client"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
 	"golang.org/x/sys/windows"
@@ -54,6 +57,16 @@ func (d *fakeDevice) Allocate(size int64) (Allocation, error) {
 	a := &fakeAllocation{d: d, bytes: make([]byte, size), h: h}
 	d.allocs = append(d.allocs, a)
 	return a, nil
+}
+
+func (d *fakeDevice) Upload(a Allocation, off int64, b []byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.gone {
+		return fmt.Errorf("%w: lost", ErrDeviceGone)
+	}
+	copy(a.(*fakeAllocation).bytes[off:off+int64(len(b))], b)
+	return nil
 }
 
 func (d *fakeDevice) FillRange(a Allocation, off, n int64, src io.ReaderAt, at int64, sink io.Writer) ([sha256.Size]byte, error) {
@@ -233,11 +246,29 @@ type deviceRig struct {
 
 func newDeviceRig(t *testing.T) *deviceRig {
 	t.Helper()
-	r := &deviceRig{held: &countedHold{}, proc: &selfProcess{}, m: newDeviceModel(t)}
+	return newDeviceRigWith(t, newDeviceModel(t), nil)
+}
+
+// newDeviceRigWith is newDeviceRig on model m, with options changed by
+// change when it is not nil.
+func newDeviceRigWith(t *testing.T, m deviceModel, change func(*Options)) *deviceRig {
+	t.Helper()
+	r := &deviceRig{held: &countedHold{}, proc: &selfProcess{}, m: m}
 	r.caller = Caller{Program: `C:\oa\modelhostd.exe`, Process: r.proc}
 	r.groups = &fakeGroups{holders: map[string]string{"engine-lease": r.caller.Program, "other-lease": `C:\oa\pytorchd.exe`}}
-	r.l = New(Options{
-		Resolver: staticModels{r.m.model: {r.m.weights, r.m.projector}}, Authorize: permitAll, Logf: t.Logf,
+	// A loan's lease watch may log after the test ends, when its lease
+	// closes at cleanup; the test's log takes nothing from then on.
+	var logMu sync.Mutex
+	ended := false
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if !ended {
+			t.Logf(format, args...)
+		}
+	}
+	o := Options{
+		Resolver: staticModels{r.m.model: {r.m.weights, r.m.projector}}, Authorize: permitAll, Logf: logf,
 		Hold: r.held.hold, Memory: "memory", Card: testCard, Groups: r.groups,
 		OpenDevice: func() (Device, error) {
 			r.opened++
@@ -246,10 +277,17 @@ func newDeviceRig(t *testing.T) *deviceRig {
 			return r.dev, nil
 		},
 		TensorStarts: func(io.ReaderAt, int64) ([]int64, error) { return r.m.starts, nil },
-	})
+	}
+	if change != nil {
+		change(&o)
+	}
+	r.l = New(o)
 	t.Cleanup(func() {
 		r.l.Close()
 		r.proc.close()
+		logMu.Lock()
+		ended = true
+		logMu.Unlock()
 	})
 	return r
 }
@@ -291,8 +329,8 @@ func fileDigest(t *testing.T, path string, off, n int64) string {
 func TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts(t *testing.T) {
 	r := newDeviceRig(t)
 	got := r.borrow(t, "engine-lease")
-	if got.Residence != loan.ResidenceDevice || !got.Proven {
-		t.Fatalf("the loan %+v, want a proven device residence", got)
+	if got.Residence != loan.ResidenceDevice {
+		t.Fatalf("the loan %+v, want a device residence", got)
 	}
 	// Parts: the weights mapping, its device parts, the projector section.
 	if len(got.Parts) < 3 {
@@ -350,16 +388,22 @@ func TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts(t *testing.T) {
 	}
 
 	// Counting: one card lease for the allocations, one memory lease for
-	// the projector's section, both labelled for the model.
+	// the fill's read buffers, given back when the fill ends, and one memory
+	// lease for the projector's section, all labelled for the model.
 	r.held.mu.Lock()
 	resources, taken, labels := slices.Clone(r.held.resources), slices.Clone(r.held.taken), slices.Clone(r.held.labels)
+	released := r.held.released
 	r.held.mu.Unlock()
-	if !slices.Equal(resources, []string{testCard, "memory"}) || taken[0] != total || taken[1] != r.m.projector.Length ||
-		labels[0] != "residency: "+r.m.model || labels[1] != labels[0] {
+	if !slices.Equal(resources, []string{testCard, "memory", "memory"}) || taken[0] != total || taken[1]%fillPiece != 0 || taken[1] == 0 ||
+		taken[2] != r.m.projector.Length || labels[0] != "residency: "+r.m.model || labels[1] != labels[0] || labels[2] != labels[0] {
 		t.Fatalf("leases on %v of %v labelled %v", resources, taken, labels)
 	}
-	// Leases: lease-1 is the card's, lease-2 the memory's.
-	r.groups.waitCalls(t, "add lease-2 engine-lease", "add lease-1 engine-lease")
+	if released != 1 {
+		t.Fatalf("%d leases released after the fill, want the read buffers' one", released)
+	}
+	// Leases: lease-1 is the card's, lease-2 the read buffers', lease-3 the
+	// memory's.
+	r.groups.waitCalls(t, "add lease-3 engine-lease", "add lease-1 engine-lease")
 
 	// A mapping-only borrower of the same holding is lent the file mapping
 	// alone beside the section, and joins no group without a lease.
@@ -376,7 +420,7 @@ func TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts(t *testing.T) {
 	if got := r.l.Return(r.caller, got.ID); got.Outcome != loan.ReturnOutcomeReturned {
 		t.Fatalf("Return = %+v", got)
 	}
-	r.groups.waitCalls(t, "remove lease-2 engine-lease", "remove lease-1 engine-lease")
+	r.groups.waitCalls(t, "remove lease-3 engine-lease", "remove lease-1 engine-lease")
 
 	// Closing the lender frees the allocations and the file once the last
 	// loan ends, and ends both leases.
@@ -395,8 +439,8 @@ func TestADeviceHoldingLendsTheFileMappingAndReadOnlyDeviceParts(t *testing.T) {
 	} else {
 		f.Close()
 	}
-	if _, released := r.held.counts(); released != 2 {
-		t.Fatalf("%d leases released, want both", released)
+	if _, released := r.held.counts(); released != 3 {
+		t.Fatalf("%d leases released, want all three", released)
 	}
 }
 
@@ -415,7 +459,7 @@ func TestALeaseOfAnotherProgramJoinsNoGroupAndASharedLeaseStays(t *testing.T) {
 	}
 	first := r.borrow(t, "engine-lease")
 	second := r.borrow(t, "engine-lease")
-	r.groups.waitCalls(t, "add lease-1 engine-lease", "add lease-2 engine-lease")
+	r.groups.waitCalls(t, "add lease-1 engine-lease", "add lease-3 engine-lease")
 	r.l.Return(r.caller, first.ID)
 	time.Sleep(100 * time.Millisecond)
 	for _, c := range r.groups.seen() {
@@ -424,7 +468,7 @@ func TestALeaseOfAnotherProgramJoinsNoGroupAndASharedLeaseStays(t *testing.T) {
 		}
 	}
 	r.l.Return(r.caller, second.ID)
-	r.groups.waitCalls(t, "remove lease-1 engine-lease", "remove lease-2 engine-lease")
+	r.groups.waitCalls(t, "remove lease-1 engine-lease", "remove lease-3 engine-lease")
 }
 
 // KIT-MR14: a runtime that cannot answer the group calls, such as one
@@ -437,7 +481,7 @@ func TestAFailedGroupCallLeavesTheLoanStanding(t *testing.T) {
 	r.groups.err = &res.ServiceError{Code: "unknown_method", Message: "AddBorrower"}
 	r.groups.mu.Unlock()
 	got := r.borrow(t, "engine-lease")
-	r.groups.waitCalls(t, "add lease-1 engine-lease", "add lease-2 engine-lease")
+	r.groups.waitCalls(t, "add lease-1 engine-lease", "add lease-3 engine-lease")
 	if !r.l.inForce(got.ID) {
 		t.Fatal("a failed group call ended the loan")
 	}
@@ -601,5 +645,211 @@ func TestAFileOpenForWritingGetsNoDeviceForm(t *testing.T) {
 	}
 	if err := os.Rename(m.weights.Extent.Path, m.weights.Extent.Path+".moved"); err == nil {
 		t.Fatal("a held file was renamed")
+	}
+}
+
+// A device fill records the weights' spans once it has
+// hashed them whole, and a later fill in a new lender is proven by that
+// record: the same device parts with the same digests, re-checked against
+// the same chunk digests. A record whose span differs from the file's
+// bytes gives the weights no device form, and the fill from memory
+// refuses them too.
+func TestADeviceFillIsRecordedAndALaterFillIsProvenByTheRecord(t *testing.T) {
+	m := newDeviceModel(t)
+	records, err := modelfiles.OpenSpanRecords(filepath.Join(t.TempDir(), "spans"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	withRecords := func(o *Options) { o.Records = records }
+	first := newDeviceRigWith(t, m, withRecords)
+	proved := make(chan error, 1)
+	first.l.proved = func(_ string, err error) { proved <- err }
+	got := first.borrow(t, "engine-lease")
+	// The first fill lends before its proof; the proof behind it writes
+	// the record.
+	if err := <-proved; err != nil {
+		t.Fatalf("the proof behind the first fill: %v", err)
+	}
+	rec, ok := records.Lookup(m.weights.Digest)
+	if !ok || rec.Length != m.weights.Length {
+		t.Fatalf("the first fill wrote no record of the weights: %+v, %v", rec, ok)
+	}
+	second := newDeviceRigWith(t, m, withRecords)
+	again := second.borrow(t, "engine-lease")
+	// The test folder's volume keeps a change journal, as C: does, so the
+	// recorded fill is proven by its record at once; a volume without one
+	// (exFAT) proves it behind the load.
+	var bound string
+	var journal error
+	if f, err := os.Open(m.weights.Extent.Path); err == nil {
+		bound, journal, _ = modelfiles.FileBindingJournal(f.Fd())
+		f.Close()
+	}
+	journaled := modelfiles.BindingJournaled(bound)
+	if !journaled && volumeKeepsJournal(t, m.weights.Extent.Path) {
+		t.Fatalf("the volume keeps a change journal, but the file's binding %q holds no change number: %v", bound, journal)
+	}
+	if again.Residence != loan.ResidenceDevice || again.Proven != journaled || len(again.Parts) != len(got.Parts) {
+		now, _ := records.Lookup(m.weights.Digest)
+		t.Fatalf("the recorded fill's loan %+v, want the first fill's %+v; record bindings %q, the file's %q", again, got, now.Bindings, bound)
+	}
+	for i := range got.Parts {
+		if again.Parts[i].Digest != got.Parts[i].Digest || again.Parts[i].Offset != got.Parts[i].Offset {
+			t.Fatalf("part %d: recorded fill %+v, first fill %+v", i, again.Parts[i], got.Parts[i])
+		}
+	}
+	h := second.l.holdings[m.model]
+	if bad, err := h.parts[0].device.check(); err != nil || len(bad) != 0 {
+		t.Fatalf("re-check of the recorded fill: bad chunks %v, %v", bad, err)
+	}
+
+	rec.Spans[1] = strings.Repeat("0", 64)
+	if err := records.Put(rec); err != nil {
+		t.Fatal(err)
+	}
+	third := newDeviceRigWith(t, m, withRecords)
+	refused := third.l.Borrow(context.Background(), third.caller, m.model, "llama-server chat", deviceAccepts, vkNT, "engine-lease")
+	if refused.Outcome == loan.BorrowOutcomeLent {
+		t.Fatalf("a fill against a wrong record was lent: %+v", refused.Loan)
+	}
+}
+
+// volumeKeepsJournal reports that the volume holding path keeps a change
+// journal (FSCTL_QUERY_USN_JOURNAL answers on a file of it).
+func volumeKeepsJournal(t *testing.T, path string) bool {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var data [80]byte
+	var n uint32
+	return windows.DeviceIoControl(windows.Handle(f.Fd()), 0x000900f4, nil, 0, &data[0], uint32(len(data)), &n, nil) == nil
+}
+
+// awaitedDevice makes its second and later allocations wait for the first
+// allocation's first upload, as a slow allocation would, and notes whether
+// that upload came.
+type awaitedDevice struct {
+	*fakeDevice
+	mu       sync.Mutex
+	first    Allocation
+	uploaded chan struct{}
+	// done ends the wait for an upload with the test.
+	done       <-chan struct{}
+	once       sync.Once
+	overlapped bool
+	// full, when set, refuses that allocation (counted from 1) as a card
+	// with no room left does.
+	full  int
+	count int
+}
+
+func (d *awaitedDevice) Allocate(size int64) (Allocation, error) {
+	d.mu.Lock()
+	first := d.first == nil
+	d.count++
+	full := d.count == d.full
+	d.mu.Unlock()
+	if !first {
+		select {
+		case <-d.uploaded:
+			d.mu.Lock()
+			d.overlapped = true
+			d.mu.Unlock()
+		case <-d.done:
+		}
+	}
+	if full {
+		return nil, errors.New("VK_ERROR_OUT_OF_DEVICE_MEMORY")
+	}
+	a, err := d.fakeDevice.Allocate(size)
+	if first {
+		d.mu.Lock()
+		d.first = a
+		d.mu.Unlock()
+	}
+	return a, err
+}
+
+func (d *awaitedDevice) Upload(a Allocation, off int64, b []byte) error {
+	d.mu.Lock()
+	first := a == d.first
+	d.mu.Unlock()
+	if first {
+		d.once.Do(func() { close(d.uploaded) })
+	}
+	return d.fakeDevice.Upload(a, off, b)
+}
+
+// TestAPartIsReadOnceItsOwnAllocationIsMade borrows a model of several
+// device parts from a device whose later allocations wait for the first
+// part's first upload: the fill reads each part as soon as its own
+// allocation is made, so the allocations wait on no fill.
+func TestAPartIsReadOnceItsOwnAllocationIsMade(t *testing.T) {
+	m := newDeviceModel(t)
+	var dev *awaitedDevice
+	r := newDeviceRigWith(t, m, func(o *Options) {
+		o.OpenDevice = func() (Device, error) {
+			dev = &awaitedDevice{fakeDevice: &fakeDevice{max: 40 << 20}, uploaded: make(chan struct{}), done: t.Context().Done()}
+			return dev, nil
+		}
+	})
+	got := r.borrow(t, "engine-lease")
+	devices := 0
+	for _, p := range got.Parts {
+		if p.Delivery == loan.DeliveryDevice {
+			devices++
+		}
+	}
+	if devices < 2 {
+		t.Fatalf("the loan has %d device parts, want several", devices)
+	}
+	dev.mu.Lock()
+	defer dev.mu.Unlock()
+	if !dev.overlapped {
+		t.Fatal("the later allocations were made before the first part's fill began")
+	}
+}
+
+// TestALaterAllocationTheCardRefusesEndsTheFillAndLendsFromMemory borrows
+// from a card that refuses the third allocation while the first part is
+// already filling: the fill stops, every allocation made and the card
+// lease are given back, and the weights are lent from memory as when no
+// device form is made.
+func TestALaterAllocationTheCardRefusesEndsTheFillAndLendsFromMemory(t *testing.T) {
+	m := newDeviceModel(t)
+	var dev *awaitedDevice
+	r := newDeviceRigWith(t, m, func(o *Options) {
+		o.OpenDevice = func() (Device, error) {
+			dev = &awaitedDevice{fakeDevice: &fakeDevice{max: 40 << 20}, uploaded: make(chan struct{}), done: t.Context().Done(), full: 3}
+			return dev, nil
+		}
+	})
+	got := r.borrow(t, "engine-lease")
+	if got.Residence != loan.ResidenceMemory {
+		t.Fatalf("the loan %+v, want the weights lent from memory", got)
+	}
+	for _, p := range got.Parts {
+		if p.Delivery == loan.DeliveryDevice {
+			t.Fatalf("the loan %+v carries a device part", got)
+		}
+	}
+	dev.mu.Lock()
+	overlapped := dev.overlapped
+	dev.mu.Unlock()
+	if !overlapped {
+		t.Fatal("the refused allocation came before the first part's fill began")
+	}
+	if live := dev.live(); live != 0 {
+		t.Fatalf("%d allocations stay made after the fill stopped", live)
+	}
+	r.held.mu.Lock()
+	defer r.held.mu.Unlock()
+	// Only the sections' memory lease stands: the card lease and the read
+	// buffers' lease are given back.
+	if standing := len(r.held.taken) - r.held.released; standing != 1 {
+		t.Fatalf("%d leases of %v stand, want the memory lease alone", standing, r.held.resources)
 	}
 }

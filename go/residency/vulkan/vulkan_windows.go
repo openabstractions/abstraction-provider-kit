@@ -864,6 +864,38 @@ func (d *Device) FillRange(a *Allocation, off, n int64, src io.ReaderAt, at int6
 	return sum, nil
 }
 
+// Upload copies b into the allocation from its byte off through the
+// staging buffer, one copy of at most the device's copy size per
+// submission, as FillRange does. The caller has read and hashed b; Upload
+// reads no file and hashes nothing, so a lender that reads and hashes on
+// several goroutines keeps the device's one copy lane busy.
+func (d *Device) Upload(a *Allocation, off int64, b []byte) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.usable(); err != nil {
+		return err
+	}
+	if err := d.owns(a); err != nil {
+		return err
+	}
+	n := int64(len(b))
+	if off < 0 || off > a.size || n > a.size-off {
+		return fmt.Errorf("vulkan: bytes %d+%d lie outside the allocation's %d", off, n, a.size)
+	}
+	if err := d.ready(d.upload, true); err != nil {
+		return err
+	}
+	for done := int64(0); done < n; {
+		m := min(d.copySize, n-done)
+		copy(d.upload.data, b[done:done+m])
+		if _, err := d.submit(d.upload, d.copyRegion(d.upload.buf, a.buf, 0, uint64(off+done), uint64(m), false)); err != nil {
+			return err
+		}
+		done += m
+	}
+	return nil
+}
+
 // readBlock reads len(b) bytes at off from src, 8 MiB per ReadAt, all in
 // flight at once (eight for a 64 MiB block).
 func readBlock(src io.ReaderAt, b []byte, off int64) error {

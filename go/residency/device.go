@@ -1,12 +1,15 @@
 package residency
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/openabstractions/abstraction-provider-kit/go/modelfiles"
 	loan "github.com/openabstractions/abstraction-storage/go/abstraction/storage/loan"
@@ -33,6 +36,9 @@ type Device interface {
 	// each byte it uploads to sink first when sink is not nil, and answers
 	// the sha256 of the bytes.
 	FillRange(a Allocation, off, n int64, src io.ReaderAt, at int64, sink io.Writer) ([sha256.Size]byte, error)
+	// Upload copies b into a from its byte off. The caller has read and
+	// hashed b; one fill's goroutines call it at once.
+	Upload(a Allocation, off int64, b []byte) error
 	// ReadBack copies n bytes of a from off to w, on the re-check queue.
 	ReadBack(a Allocation, off, n int64, w io.Writer) error
 	// Close frees the device and every allocation still made on it.
@@ -58,7 +64,10 @@ var ErrDeviceGone = errors.New("residency: the device takes no more copies")
 // object, in one allocation, and the sha256 of its own bytes.
 type deviceAlloc struct {
 	DevicePart
-	alloc  Allocation
+	alloc Allocation
+	// ready is set, under the fill's queue lock, once alloc is made; the
+	// fill reads into it from then on.
+	ready  bool
 	export uintptr
 	digest string
 }
@@ -75,6 +84,27 @@ type deviceForm struct {
 	dev    Device
 	allocs []*deviceAlloc
 	chunks [][sha256.Size]byte
+	// times is the fill's own account of where its time went.
+	times fillTimes
+	// binding is the held file's identity, "" when it could not be read; a
+	// span record is trusted only for the file it names.
+	binding string
+	// buffers, when set, takes the memory for a fill's read buffers: it
+	// answers how many of streams buffers of piece bytes it holds, a
+	// channel closed when that memory is taken back, and the release.
+	// allowed is how many of the fill's streams may take another lane.
+	buffers func(streams int, piece int64) (int, <-chan struct{}, func())
+	allowed atomic.Int64
+	// allocate, when set, makes one allocation; the fill calls it for each
+	// part in order and reads into each part as soon as its own allocation
+	// is made. Without it every allocation is made before the fill.
+	allocate func(*deviceAlloc) error
+	// proven is set once every byte of the object is proven: at the fill
+	// of a recorded object, or when the proof behind the load ends well.
+	proven atomic.Bool
+	// disproved is set when the proof behind the load found other bytes,
+	// before its borrowers are asked to yield.
+	disproved atomic.Bool
 	// lease is the card lease counting the allocations, "" for none; lost
 	// closes when the resource service ends it.
 	lease   string
@@ -90,18 +120,27 @@ type deviceForm struct {
 // fillDevice gives the role p a device form, or answers why it gets none
 // (errNoDeviceForm wrapped) and leaves nothing held. budget is the device
 // parts a loan of the model may carry beside its other parts.
-func (l *Lender) fillDevice(model string, p Part, budget int) (*deviceForm, error) {
+func (l *Lender) fillDevice(ctx context.Context, model string, p Part, budget int) (*deviceForm, error) {
 	if l.opts.OpenDevice == nil || l.opts.TensorStarts == nil {
 		return nil, fmt.Errorf("%w: no device is configured", errNoDeviceForm)
 	}
 	if budget < 1 {
 		return nil, fmt.Errorf("%w: the loan has no room for a device part", errNoDeviceForm)
 	}
+	began := time.Now()
 	file, err := openHeldFile(p.Extent)
 	if err != nil {
 		return nil, err
 	}
 	d := &deviceForm{part: p, file: file}
+	var journal error
+	if d.binding, journal, err = file.binding(); err != nil {
+		l.logf("residency: %s's file identity could not be read, so it is proven behind every load: %v", model, err)
+	} else if journal != nil && l.journalLogged.CompareAndSwap(false, true) {
+		// Once per lender: a volume without a journal answers the same for
+		// every file.
+		l.logf("residency: %s's file holds no change number, so its record is proven behind every load: %v", model, journal)
+	}
 	fail := func(err error) (*deviceForm, error) {
 		d.free()
 		return nil, err
@@ -110,10 +149,12 @@ func (l *Lender) fillDevice(model string, p Part, budget int) (*deviceForm, erro
 	if err != nil {
 		return fail(fmt.Errorf("%w: the weights' tensor table: %v", errNoDeviceForm, err))
 	}
+	tabled := time.Now()
 	dev, err := l.device()
 	if err != nil {
 		return fail(fmt.Errorf("%w: the device: %v", errNoDeviceForm, err))
 	}
+	opened := time.Now()
 	d.dev = dev
 	packed, err := PackTensors(starts, p.Length, dev.MaxAllocationSize())
 	if err != nil {
@@ -136,43 +177,89 @@ func (l *Lender) fillDevice(model string, p Part, budget int) (*deviceForm, erro
 		}
 		d.lease, d.lost, d.release = held.Lease, held.Lost, held.Release
 	}
-	// One pass proves the object, takes every chunk's digest and each part's
-	// own digest: the bytes between parts from the file, each part's bytes
-	// as they are uploaded (KIT-MR11).
-	hasher, err := NewChunkHasher(0)
-	if err != nil {
+	for _, dp := range packed {
+		d.allocs = append(d.allocs, &deviceAlloc{DevicePart: dp})
+	}
+	// The allocations are made one after another as the fill runs, and
+	// each part's reads begin once its own allocation is made.
+	d.allocate = func(a *deviceAlloc) error {
+		made, err := dev.Allocate(a.Length)
+		if err != nil {
+			l.deviceFailed(dev, err)
+			return fmt.Errorf("%w: an allocation of %d bytes: %v", errNoDeviceForm, a.Length, err)
+		}
+		a.alloc = made
+		return nil
+	}
+	// The fill uploads each part as it reads it and takes the part's own
+	// digest and the chunk digests from the same bytes; an
+	// unrecorded object is proven behind the load.
+	d.buffers = func(streams int, piece int64) (int, <-chan struct{}, func()) {
+		return l.fillBuffers(ctx, model, streams, piece)
+	}
+	leased := time.Now()
+	chunks, behind, err := fillAllocations(ctx, d, d.file, l.opts.Records)
+	filled := time.Now()
+	ms := func(a, b time.Time) int64 { return b.Sub(a).Milliseconds() }
+	defer func() {
+		l.logf("residency: the device form of %s: file and tensor table %d ms, device %d ms, card lease %d ms, allocation and fill %d ms (%s), export %d ms",
+			model, ms(began, tabled), ms(tabled, opened), ms(opened, leased), ms(leased, filled), &d.times, ms(filled, time.Now()))
+	}()
+	if errors.Is(err, errNoDeviceForm) {
 		return fail(err)
 	}
-	for _, dp := range packed {
-		a, err := dev.Allocate(dp.Length)
-		if err != nil {
-			l.deviceFailed(dev, err)
-			return fail(fmt.Errorf("%w: an allocation of %d bytes: %v", errNoDeviceForm, dp.Length, err))
-		}
-		da := &deviceAlloc{DevicePart: dp, alloc: a}
-		d.allocs = append(d.allocs, da)
-		if err := copyRange(hasher, file, hasher.Offset(), dp.Offset); err != nil {
-			return fail(fmt.Errorf("%w: %v", errNoDeviceForm, err))
-		}
-		sum, err := dev.FillRange(a, 0, dp.Length, file, dp.Offset, hasher)
-		if err != nil {
-			l.deviceFailed(dev, err)
-			return fail(fmt.Errorf("%w: the fill: %v", errNoDeviceForm, err))
-		}
-		da.digest = "sha256:" + hex.EncodeToString(sum[:])
-		if da.export, err = a.Export(); err != nil {
+	if err != nil {
+		l.deviceFailed(dev, err)
+		return fail(fmt.Errorf("%w: the fill: %v", errNoDeviceForm, err))
+	}
+	for _, da := range d.allocs {
+		if da.export, err = da.alloc.Export(); err != nil {
 			return fail(fmt.Errorf("%w: the export: %v", errNoDeviceForm, err))
 		}
 	}
-	if err := copyRange(hasher, file, hasher.Offset(), p.Length); err != nil {
-		return fail(fmt.Errorf("%w: %v", errNoDeviceForm, err))
-	}
-	whole, chunks := hasher.Sum()
-	if "sha256:"+hex.EncodeToString(whole[:]) != p.Digest {
-		return fail(fmt.Errorf("%w: the weights' bytes are not their published digest", errNoDeviceForm))
-	}
 	d.chunks = chunks
+	d.proven.Store(behind == nil)
+	if behind != nil {
+		l.behind.Go(func() { l.proveBehind(model, d, behind) })
+	}
 	return d, nil
+}
+
+// proveBehind runs an unrecorded object's proof behind its load. Bytes that
+// are not the object's digest give up the holding that lends them, with
+// one log line; a proof the holding's end cut short proves nothing.
+func (l *Lender) proveBehind(model string, d *deviceForm, prove func(context.Context) error) {
+	err := prove(l.ctx)
+	if l.proved != nil {
+		defer l.proved(model, err)
+	}
+	switch {
+	case err == nil:
+		d.proven.Store(true)
+		l.logf("residency: %s's weights are proven and recorded", model)
+	case errors.Is(err, modelfiles.ErrDigest):
+		l.mu.Lock()
+		h := l.holdings[model]
+		mine := h != nil && slices.ContainsFunc(h.parts, func(r *resident) bool { return r.device == d })
+		l.mu.Unlock()
+		d.disproved.Store(true)
+		// The mark comes first: a borrow that retries while this holding
+		// is given up begins no new fill from the file.
+		l.noteDamaged(d.part.Extent.Path, d.binding)
+		l.logf("residency: %s is damaged and leaves memory: %v", model, err)
+		if l.opts.Disproved != nil {
+			l.opts.Disproved(model, d.part)
+		}
+		if mine {
+			l.evict(h, "its weights are damaged")
+		}
+		l.yieldDamaged(model, d.lease)
+		// Every other holding of the same file, under any model id, goes
+		// too, and none fills from it until it is replaced.
+		l.markDamaged(d.part.Extent.Path, d.binding, "its file is damaged")
+	default:
+		l.logf("residency: the proof of %s behind its load stopped: %v", model, err)
+	}
 }
 
 // copyRange writes the object's bytes from..to, read from r, to w.
@@ -234,8 +321,10 @@ func (d *deviceForm) give() {
 // free frees every allocation, closes the held file and ends the card lease.
 func (d *deviceForm) free() {
 	for _, a := range d.allocs {
-		//unchecked: an allocation a timed-out copy may touch stays until its device closes
-		a.alloc.Free()
+		if a.alloc != nil {
+			//unchecked: an allocation a timed-out copy may touch stays until its device closes
+			a.alloc.Free()
+		}
 	}
 	if d.file != nil {
 		d.file.Close()
@@ -294,10 +383,11 @@ func (d *deviceForm) onDevice(lo, hi int64) bool {
 
 // chunkSum hashes bytes lo..hi of the role's object as they are now: the
 // bytes in device parts read back from the device, from both allocations
-// where a chunk spans two, and the rest from the held file (KIT-MR11).
+// where a chunk spans two, and the rest from the held file. The
+// digest is spanTree's, as the fill takes it.
 func (d *deviceForm) chunkSum(lo, hi int64) ([sha256.Size]byte, error) {
 	var sum [sha256.Size]byte
-	h := sha256.New()
+	h := newSpanTree()
 	at := lo
 	for _, a := range d.allocs {
 		s, e := max(a.Offset, lo), min(a.Offset+a.Length, hi)
@@ -315,8 +405,7 @@ func (d *deviceForm) chunkSum(lo, hi int64) ([sha256.Size]byte, error) {
 	if err := copyRange(h, d.file, at, hi); err != nil {
 		return sum, err
 	}
-	h.Sum(sum[:0])
-	return sum, nil
+	return h.Sum(), nil
 }
 
 // check reads back every chunk that holds device bytes and answers the
@@ -359,4 +448,37 @@ func (d *deviceForm) refill(i int) error {
 		return fmt.Errorf("%w: chunk %d differs after its refill", modelfiles.ErrDamaged, i)
 	}
 	return nil
+}
+
+// fillBuffers holds memory for a fill's read buffers in the lender's memory
+// resource: streams buffers of piece bytes, or half as many while the
+// resource refuses, down to one. One buffer is read into without a lease
+// when even that is refused, and the line says so.
+func (l *Lender) fillBuffers(ctx context.Context, model string, streams int, piece int64) (int, <-chan struct{}, func()) {
+	if l.opts.Hold == nil || l.opts.Memory == "" {
+		return streams, nil, func() {}
+	}
+	var err error
+	for n := streams; n >= 1; n /= 2 {
+		var held HoldingLease
+		if held, err = l.opts.Hold(ctx, l.opts.Memory, int64(n)*piece, holdingLabel(model)); err == nil {
+			return n, held.Lost, held.Release
+		}
+	}
+	l.logf("residency: %s fills on one stream; memory for its read buffers was refused: %v", model, err)
+	return 1, nil, func() {}
+}
+
+// rebind reads the held file's binding again for the record a proof
+// writes. The file is held against writing, so its bytes are the ones
+// proven; a change journal may still have moved on since the hold began,
+// as when a scanner closes the file a download just wrote.
+func (d *deviceForm) rebind() string {
+	if d.file == nil {
+		return d.binding
+	}
+	if b, _, err := d.file.binding(); err == nil {
+		return b
+	}
+	return d.binding
 }

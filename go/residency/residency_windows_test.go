@@ -600,9 +600,11 @@ func (s slowModels) Parts(ctx context.Context, model string) ([]Part, error) {
 	return s.staticModels.Parts(ctx, model)
 }
 
-// A borrower whose deadline passes while the holding fills reads busy; the
-// fill goes on and the next borrow is lent from it.
-func TestABorrowPastItsDeadlineDuringAFillIsBusy(t *testing.T) {
+// A borrower whose deadline passes while the holding fills reads busy, and
+// the fill it alone waited for stops: no fill runs for nobody while the
+// engine reads the file itself. The next borrow fills the model again and
+// is lent.
+func TestABorrowPastItsDeadlineDuringAFillIsBusyAndTheFillStops(t *testing.T) {
 	dir := t.TempDir()
 	weights := writeModel(t, dir, "weights", 8192)
 	model := digestOf([]byte("test manifest"))
@@ -616,6 +618,17 @@ func TestABorrowPastItsDeadlineDuringAFillIsBusy(t *testing.T) {
 	defer cancel()
 	if got := l.Borrow(ctx, c, model, "engine", []loan.Delivery{loan.DeliveryMapping}, nil, ""); got.Outcome != loan.BorrowOutcomeBusy {
 		t.Fatalf("Borrow during the fill = %+v, want busy", got)
+	}
+	// The stopped fill leaves the lender: its Resolver call ended with the
+	// fill's context, before release.
+	for {
+		l.mu.Lock()
+		h := l.holdings[model]
+		l.mu.Unlock()
+		if h == nil {
+			break
+		}
+		<-h.ready
 	}
 	close(release)
 	if got := l.Borrow(context.Background(), c, model, "engine", []loan.Delivery{loan.DeliveryMapping}, nil, ""); got.Outcome != loan.BorrowOutcomeLent {

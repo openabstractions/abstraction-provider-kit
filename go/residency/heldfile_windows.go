@@ -127,6 +127,18 @@ func (f *heldFile) check() error {
 	}
 }
 
+// binding is the held file's identity (modelfiles.FileBinding), which a
+// span record made from it carries. It reads under the lock Close closes
+// the file handle under, so a closed holding's handle is never asked.
+func (f *heldFile) binding() (string, error, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return "", nil, errors.New("residency: the weights file is no longer held")
+	}
+	return modelfiles.FileBindingJournal(uintptr(f.file))
+}
+
 // Section is the read-only file-backed section's handle in this process,
 // which the lender duplicates into a borrower with SECTION_MAP_READ and
 // SECTION_QUERY (KIT-MR9).
@@ -189,6 +201,8 @@ func (f *heldFile) Close() {
 		windows.CloseHandle(f.section)
 		f.section = 0
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.file != 0 {
 		//unchecked: closing this lender's own file handle
 		windows.CloseHandle(f.file)
